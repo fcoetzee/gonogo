@@ -67,6 +67,14 @@ th { color: var(--mu); font-weight: 600; }
 #overlay { position: fixed; inset: 0; background: rgba(14,17,22,.94); display: none; flex-direction: column; justify-content: center; gap: 14px; padding: 30px; z-index: 5; }
 #overlay.on { display: flex; }
 .err { color: #FF7A7A; }
+.list .tog, .tog { flex: none; width: auto; display: inline-flex; align-items: center; border-bottom: 2px solid #3A4350; min-height: 36px; padding: 0 12px; border: 2px solid #3A4350; border-radius: 18px; background: none; font-size: 13px; font-weight: 700; }
+.list .tog[aria-pressed=true], .tog[aria-pressed=true] { background: var(--go); border-color: var(--go); color: var(--bg); }
+.tog:disabled { opacity: 1; }
+.step { display: flex; align-items: center; gap: 10px; }
+.step button { width: 40px; height: 40px; border-radius: 20px; border: 2px solid #3A4350; background: none; font-size: 20px; font-weight: 700; }
+.step button:disabled { opacity: .3; }
+.kv > span:first-child { flex: 1; min-width: 0; }
+.step b { min-width: 66px; text-align: center; }
 </style>
 </head>
 <body>
@@ -104,13 +112,14 @@ th { color: var(--mu); font-weight: 600; }
   </div>
 
   <div class="list">
-    <div class="kv"><span>Go ratio</span><b>75%</b></div>
+    <div class="kv" style="align-items:center"><span><span style="display:block" id="calLab">Set-up</span><span class="mu" style="font-size:12px" id="calInfo"></span></span><button class="tog" id="calTog">Recalibrate</button></div>
+    <div class="kv" style="align-items:center"><span><span style="display:block">Baseline · this test</span><span class="mu" style="font-size:12px" id="baseInfo"></span></span><button class="tog" id="baseTog">New baseline</button></div>
     <div class="kv"><span>Deadline</span><b id="dlNow" style="color:var(--go)">set by baseline</b></div>
-    <div class="kv"><span>Session</span><b>3 × 2 min · rest 60 s</b></div>
+    <div class="kv" style="align-items:center"><span id="cfgLine" class="mu"></span><button class="tog" id="cfgBtn" aria-pressed="false">Settings ›</button></div>
   </div>
 
   <div class="push">
-    <button class="big" id="startBtn">Start: set up, baseline, 3 blocks</button>
+    <button class="big" id="startBtn">Start</button>
     <button class="ghost" id="histBtn">History and export</button>
     <span class="mu" id="lastLine" style="text-align:center"></span>
   </div>
@@ -150,6 +159,16 @@ th { color: var(--mu); font-weight: 600; }
   </div>
 </section>
 
+<section id="settings" class="screen">
+  <h1>Settings</h1>
+  <div class="mu">Apply to every test. The deadline steps (−10 ms on time, +40 ms late) are fixed: they hold you at 80% on time.</div>
+  <div class="list" id="cfgList"></div>
+  <div class="push">
+    <button class="ghost" id="cfgReset">Reset to defaults</button>
+    <button class="big" id="cfgBack">Done</button>
+  </div>
+</section>
+
 <section id="history" class="screen">
   <div class="row"><h1>History</h1><span class="mu" id="histKey"></span></div>
   <div class="seg" data-key="histPos">
@@ -157,7 +176,7 @@ th { color: var(--mu); font-weight: 600; }
     <button data-v="side">Side</button>
   </div>
   <div style="overflow-x:auto"><table id="histTable"></table></div>
-  <div class="mu">Flagged (!) sessions slowed more than 60 ms over baseline: their deadline gain was discarded.</div>
+  <div class="mu">Flagged (!) sessions slowed past the slowing limit: their deadline gain was discarded.</div>
   <div class="push">
     <button class="big" id="csvBtn">Export all reps (CSV)</button>
     <button class="ghost" id="histBack">Back</button>

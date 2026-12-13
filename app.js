@@ -15,6 +15,19 @@ db.keys = db.keys || {};
 db.reps = db.reps || [];
 db.sessions = db.sessions || [];
 const S = db.settings;
+const DEFAULTS = { ...CFG };
+const EDIT = [
+  ['goRatio', 'Go ratio', 0.5, 0.9, 0.05, v => Math.round(v * 100) + '%', 'Share of cues that are Go'],
+  ['blocks', 'Blocks', 1, 6, 1, v => String(v), 'Per session'],
+  ['blockSec', 'Block length', 60, 300, 30, v => `${Math.floor(v / 60)}:${String(v % 60).padStart(2, '0')}`, 'Minutes of reps per block'],
+  ['restSec', 'Rest', 30, 180, 15, v => v + ' s', 'Between blocks'],
+  ['baselineReps', 'Baseline reps', 6, 20, 2, v => String(v), 'All-Go reps when measuring a baseline'],
+  ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
+  ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
+  ['slowLimit', 'Slowing limit', 30, 120, 10, v => '+' + v + ' ms', 'Over baseline: session flagged, deadline gain discarded'],
+];
+S.cfg = S.cfg || {};
+for (const [k] of EDIT) if (Number.isFinite(S.cfg[k])) CFG[k] = S.cfg[k];
 const save = () => localStorage.setItem(LS, JSON.stringify(db));
 const keyOf = () => `${S.pos}|${S.test}`;
 
@@ -49,6 +62,18 @@ function renderSetup() {
     ? 'Phone beside the target, screen facing you. The screen flashes the cue.'
     : 'Phone 3 m to either side, square to your line, hip height, landscape. Tones for cues, spoken feedback.';
   const k = db.keys[keyOf()];
+  $('cfgLine').textContent = `${Math.round(CFG.goRatio * 100)}% Go · ${CFG.blocks} × ${EDIT[2][5](CFG.blockSec)} · rest ${CFG.restSec} s`;
+  const c = db.cal && db.cal[S.pos];
+  const cOk = c && (!T.lunge || c.lunge);
+  $('calLab').textContent = `Set-up · ${S.pos}`;
+  $('calInfo').textContent = cOk ? `saved ${new Date(c.ts).toLocaleDateString()}${c.lunge ? '' : ' · arm tests'}` : c ? 'needed: lunge tests need the foot zone' : 'needed: none saved';
+  $('calTog').setAttribute('aria-pressed', String(!!S.forceCal || !cOk));
+  $('calTog').disabled = !cOk;
+  $('calTog').textContent = cOk ? 'Recalibrate' : 'Needed';
+  $('baseInfo').textContent = k && k.baseline ? `${k.baseline} ms · ${k.baselineTs ? new Date(k.baselineTs).toLocaleDateString() : 'saved'}` : 'needed: none for this test';
+  $('baseTog').setAttribute('aria-pressed', String(!!S.forceBase || !(k && k.baseline)));
+  $('baseTog').disabled = !(k && k.baseline);
+  $('baseTog').textContent = k && k.baseline ? 'New baseline' : 'Needed';
   $('dlNow').textContent = k && k.deadline ? `${k.deadline} ms (last saved)` : 'set by baseline';
   const last = db.sessions.filter(s => s.pos === S.pos && s.test === S.test).pop();
   $('lastLine').textContent = last
@@ -252,22 +277,21 @@ function calUi(step, hint = '', status = '') {
 }
 function dots(n, k) { $('calDots').innerHTML = Array.from({ length: n }, (_, i) => `<span class="${i < k ? 'f' : ''}"></span>`).join(''); }
 
-async function calibrate() {
-  show('calib');
-  const T = TESTS[S.test];
-  $('calMode').textContent = S.pos.toUpperCase();
-  CAL = {};
-  $('ovl').getContext('2d').clearRect(0, 0, 9999, 9999);
-  dots(0, 0);
+function hintGuard() {
+  return S.pos === 'side' ? 'Phone 3 m to your side, square to your line. Back foot and target in frame.' : 'Phone beside the target, screen facing you.';
+}
 
+async function takeGuard() {
   for (let s = 10; s > 0; s--) {
-    calUi('Take guard', S.pos === 'side' ? 'Phone 3 m to your side, square to your line. Back foot and target in frame.' : 'Phone beside the target, screen facing you.', `${s} s`);
+    calUi('Take guard', hintGuard(), `${s} s`);
     if (s === 10) speak('Take guard. Ten seconds.');
     if (s === 3) speak('Hold still');
     await tick(1000);
   }
+}
 
-  // still: noise floors
+// Background noise (mic + camera). Run every session: light and room noise change.
+async function measureStill() {
   calUi('Hold still', 'Measuring background noise and camera noise.');
   const p0 = nowPres(), m0 = micNow();
   await tick(3000);
@@ -279,12 +303,15 @@ async function calibrate() {
   if (CAL.still.length < 20) throw new Error('Camera gave too few frames. Check that camera access is allowed.');
   const stillMean = new Float32Array(CAM.gw * CAM.gh);
   for (const f of CAL.still) for (let i = 0; i < stillMean.length; i++) stillMean[i] += f.cells[i] / CAL.still.length;
+  return stillMean;
+}
 
-  // speaker -> mic round trip
-  calUi('Stay still: 5 beeps', 'Timing the speaker against the microphone.');
+// Speaker -> mic round trip. Run every session: it can change when the phone restarts audio.
+async function measureLatency(n) {
+  calUi(`Stay still: ${n} beeps`, 'Timing the speaker against the microphone.');
   const Ls = [], leaks = [];
-  for (let i = 0; i < 5; i++) {
-    dots(5, i);
+  for (let i = 0; i < n; i++) {
+    dots(n, i);
     const at = playCue('go');
     await waitMic(at + 0.6);
     let L = null;
@@ -292,12 +319,14 @@ async function calibrate() {
     if (L != null) { Ls.push(L); leaks.push(peakIn(A.t, A.hp, at + L, at + L + 0.2)); }
     await tick(350);
   }
-  dots(5, 5);
-  if (Ls.length < 3) throw new Error('The microphone did not hear the beeps. Turn the media volume up and try again.');
+  dots(n, n);
+  if (Ls.length < Math.min(3, n)) throw new Error('The microphone did not hear the beeps. Turn the media volume up and try again.');
   CAL.L = median(Ls);
   CAL.leak = Math.max(...leaks);
+}
 
-  // extensions (+ lunges): hit loudness and zones
+// Hit loudness and arm/foot zones: only when calibrating.
+async function measureHitsZones(stillMean, lunge) {
   for (let attempt = 1; ; attempt++) {
     const hitPeaks = [], landPeaks = [];
     const armScore = new Float32Array(CAM.gw * CAM.gh), footScore = new Float32Array(CAM.gw * CAM.gh);
@@ -306,7 +335,7 @@ async function calibrate() {
       const fr = CAM.frames.filter(f => f.t >= t0 && f.t <= t1);
       for (const f of fr) for (let i = 0; i < acc.length; i++) acc[i] += Math.max(0, f.cells[i] - stillMean[i]) / Math.max(1, fr.length);
     };
-    calUi('At each beep: extend and hit the target', T.prep ? 'Straight extension, no prep. 5 times.' : '5 times.');
+    calUi('At each beep: extend and hit the target', 'Straight extension, no prep. 5 times.');
     speak('At each beep, extend and hit.');
     await tick(2500);
     for (let i = 0; i < 5; i++) {
@@ -325,7 +354,7 @@ async function calibrate() {
       await tick(800);
     }
     dots(5, 5);
-    if (T.lunge) {
+    if (lunge) {
       calUi('At each beep: advance-lunge SHORT of the target', '3 times. Land as you normally do: the landing must not count as a hit.');
       speak('At each beep, lunge short of the target.');
       await tick(3000);
@@ -342,10 +371,10 @@ async function calibrate() {
     }
     const th = hitThreshold(hitPeaks, landPeaks, CAL.noiseHp, CAL.leak);
     const arm = nArm ? pickZone(armScore, CAM.gw, CAM.gh) : null;
-    const foot = T.lunge && nFoot ? pickZone(footScore, CAM.gw, CAM.gh, { r0: Math.floor(CAM.gh * 0.6), exclude: arm }) : null;
-    let why = !th.ok ? th.why : !arm ? 'arm not seen' : T.lunge && !foot ? 'front foot not seen' : null;
-    if (why && attempt >= 3 && th.ok === false && hitPeaks.length >= 3 && arm && (!T.lunge || foot)) {
-      // give up separating landings: run anyway, warn
+    const foot = lunge && nFoot ? pickZone(footScore, CAM.gw, CAM.gh, { r0: Math.floor(CAM.gh * 0.6), exclude: arm }) : null;
+    let why = !th.ok ? th.why : !arm ? 'arm not seen' : lunge && !foot ? 'front foot not seen' : null;
+    CAL.warn = '';
+    if (why && attempt >= 3 && !th.ok && hitPeaks.length >= 3 && arm && (!lunge || foot)) {
       CAL.thr = Math.min(...hitPeaks) * 0.5; CAL.warn = 'Landings may count as hits: use a harder target or a softer floor.';
       why = null;
     } else if (th.ok) CAL.thr = th.thr;
@@ -354,18 +383,63 @@ async function calibrate() {
       await speak(`Again. ${why}.`);
       continue;
     }
-    CAL.arm = arm; CAL.foot = foot;
-    CAL.armThr = zoneThr(arm, CAL.still);
-    CAL.footThr = foot ? zoneThr(foot, CAL.still) : null;
-    CAL.allThr = zoneThr(ALL(), CAL.still);
+    CAL.arm = arm; CAL.foot = foot; CAL.lunge = lunge;
+    return;
+  }
+}
+
+function zoneThresholds() {
+  CAL.armThr = zoneThr(CAL.arm, CAL.still);
+  CAL.footThr = CAL.foot ? zoneThr(CAL.foot, CAL.still) : null;
+  CAL.allThr = zoneThr(ALL(), CAL.still);
+}
+
+const KEEP = ['ts', 'thr', 'arm', 'foot', 'lunge', 'gw', 'gh', 'warn', 'noiseHp'];
+function savedCal() {
+  const c = db.cal && db.cal[S.pos];
+  if (!c) return null;
+  if (TESTS[S.test].lunge && !c.lunge) return null;
+  return c;
+}
+
+// Full set-up when asked (or nothing saved); otherwise reuse hits and zones and only re-measure noise and timing.
+async function prepare() {
+  show('calib');
+  const T = TESTS[S.test];
+  const saved = savedCal();
+  const full = S.forceCal || !saved || saved.gw !== CAM.gw || saved.gh !== CAM.gh;
+  $('calMode').textContent = S.pos.toUpperCase() + (full ? ' · CALIBRATE' : ' · SAVED SET-UP');
+  CAL = full ? {} : { thr: saved.thr, arm: saved.arm, foot: saved.foot, lunge: saved.lunge, warn: saved.warn };
+  $('ovl').getContext('2d').clearRect(0, 0, 9999, 9999);
+  dots(0, 0);
+  if (!full) drawZones();
+  await takeGuard();
+  const stillMean = await measureStill();
+  await measureLatency(full ? 5 : 3);
+  if (!full) {
+    zoneThresholds();
+    drawZones();
+    const louder = CAL.noiseHp * 6 > CAL.thr;
+    calUi('Ready', `Saved set-up from ${new Date(saved.ts).toLocaleDateString()}. Phone must be where it was. If the boxes are off your arm, Cancel and tick Recalibrate.`,
+      louder ? 'Room is louder than at set-up: recalibrate if noise counts as hits.' : `Round trip ${Math.round(CAL.L * 1000)} ms`);
+    await sleep(1500);
+    return;
+  }
+  for (;;) {
+    await measureHitsZones(stillMean, T.lunge);
+    zoneThresholds();
     drawZones();
     calUi('Set', 'Three quick hits within 5 s to redo the hits and zones.', CAL.warn || `Round trip ${Math.round(CAL.L * 1000)} ms`);
     await speak('Set. Three quick hits to redo.');
     const r0 = micNow();
     await tick(5000);
-    if (crossings(A.t, A.hp, CAL.thr, r0, micNow()).length >= 3) { await speak('Redo.'); attempt = 0; continue; }
-    return;
+    if (crossings(A.t, A.hp, CAL.thr, r0, micNow()).length >= 3) { await speak('Redo.'); continue; }
+    break;
   }
+  db.cal = db.cal || {};
+  db.cal[S.pos] = Object.fromEntries(KEEP.map(k => [k, k === 'ts' ? new Date().toISOString() : k === 'gw' ? CAM.gw : k === 'gh' ? CAM.gh : CAL[k]]));
+  S.forceCal = false;
+  save();
 }
 
 // ---------- one rep ----------
@@ -497,27 +571,38 @@ async function session() {
     calUi('Starting camera and microphone…');
     await startAudio();
     await startCamera(S.pos === 'front' ? 'user' : S.sideCam);
-    await calibrate();
+    await prepare();
 
-    // baseline
     show('run');
     const T = TESTS[S.test];
     const head = t => { $('runHead').textContent = `${S.pos === 'front' ? 'Front' : 'Side'} · ${T.label} · ${t}`; };
     counters([]);
-    $('dlRun').textContent = 'baseline';
-    await speak(`Baseline. Ten reps, all go.`);
-    const bl = [];
-    let tries = 0;
-    while (bl.length < CFG.baselineReps) {
-      head(`Baseline ${bl.length + 1} of ${CFG.baselineReps}`); $('runTime').textContent = '';
-      if (++tries > 25) throw new Error('Baseline failed: too many reps without a clean hit.');
-      const r = await doRep({ phase: 'baseline', block: 0, deadline: null });
-      if (!r) continue;
-      reps.push(r);
-      if (r.result === 'ok') bl.push(r.rt);
+    const k = keyOf();
+    const kept = db.keys[k] && db.keys[k].baseline;
+    if (kept && !S.forceBase) {
+      baseline = kept;
+      await speak(`Saved baseline ${baseline}.`);
+    } else {
+      $('dlRun').textContent = 'baseline';
+      await speak(`Baseline. ${CFG.baselineReps} reps, all go.`);
+      const bl = [];
+      let tries = 0;
+      while (bl.length < CFG.baselineReps) {
+        head(`Baseline ${bl.length + 1} of ${CFG.baselineReps}`); $('runTime').textContent = '';
+        if (++tries > CFG.baselineReps * 2 + 5) throw new Error('Baseline failed: too many reps without a clean hit.');
+        const r = await doRep({ phase: 'baseline', block: 0, deadline: null });
+        if (!r) continue;
+        reps.push(r);
+        if (r.result === 'ok') bl.push(r.rt);
+      }
+      baseline = Math.round(median(bl));
+      db.keys[k] = db.keys[k] || {};
+      db.keys[k].baseline = baseline;
+      db.keys[k].baselineTs = new Date().toISOString();
+      S.forceBase = false;
+      save();
     }
-    baseline = Math.round(median(bl));
-    const saved = db.keys[keyOf()] && db.keys[keyOf()].deadline;
+    const saved = db.keys[k] && db.keys[k].deadline;
     deadline = d0 = initialDeadline(baseline, saved);
     await speak(`Baseline ${baseline}. Deadline ${deadline}.`);
 
@@ -558,7 +643,7 @@ async function session() {
 
 async function rest(b) {
   idle('Rest', '');
-  await speak('Rest, sixty seconds.');
+  await speak(`Rest, ${CFG.restSec} seconds.`);
   const t0 = performance.now();
   for (;;) {
     const left = CFG.restSec - (performance.now() - t0) / 1000;
@@ -592,7 +677,6 @@ function finish(reps, baseline, d0, d1, blocksDone) {
   const k = keyOf();
   db.keys[k] = db.keys[k] || {};
   if (!s.flagged) db.keys[k].deadline = d1;
-  db.keys[k].baseline = baseline;
   save();
   stopMedia();
 
@@ -604,7 +688,7 @@ function finish(reps, baseline, d0, d1, blocksDone) {
     ['False starts', `${s.nogoFalse + s.goFalse + s.early} (No-Go ${s.nogoFalse}, early ${s.early}, guessed ${s.goFalse})`],
     ['Median Go time', s.medianGo != null ? `${s.medianGo} ms` : '–'],
     ['Baseline', `${baseline} ms`],
-    ['Slowing', s.slowing != null ? `${sgn(s.slowing)} ms${s.flagged ? ' (over +60: flagged)' : ''}` : '–'],
+    ['Slowing', s.slowing != null ? `${sgn(s.slowing)} ms${s.flagged ? ` (over +${CFG.slowLimit}: flagged)` : ''}` : '–'],
     ['Deadline', `${d0} → ${d1} ms`],
   ];
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
@@ -612,7 +696,7 @@ function finish(reps, baseline, d0, d1, blocksDone) {
   if (T.prep) rows.push(['Void (no prep seen)', s.voids]);
   $('sumList').innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${b}</b></div>`).join('');
   $('sumNote').textContent = s.flagged
-    ? `You slowed ${s.slowing} ms over today's baseline, so this session's deadline is discarded. Next session starts again from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
+    ? `You slowed ${s.slowing} ms over your baseline, so this session's deadline is discarded. Next session starts again from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
     : `Deadline saved: next session for this test starts at ${d1} ms.`;
   show('summary');
   if (S.pos === 'side') speak(`Done. Go on time ${pct(s.onTime, s.goN)}. No-Go held ${pct(s.nogoOk, s.nogoN)}. Slowing ${s.slowing} milliseconds.`);
@@ -638,6 +722,21 @@ function exportCsv() {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
+// ---------- settings ----------
+function renderCfg() {
+  $('cfgList').innerHTML = EDIT.map(([k, lab, lo, hi, st, fmt, sub]) =>
+    `<div class="kv" style="align-items:center"><span><span style="display:block">${lab}</span><span class="mu" style="font-size:12px">${sub}</span></span>` +
+    `<span class="step"><button data-k="${k}" data-d="-1" ${CFG[k] <= lo + 1e-9 ? 'disabled' : ''}>−</button><b>${fmt(CFG[k])}</b><button data-k="${k}" data-d="1" ${CFG[k] >= hi - 1e-9 ? 'disabled' : ''}>+</button></span></div>`).join('');
+}
+function stepCfg(k, d) {
+  const [, , lo, hi, st] = EDIT.find(e => e[0] === k);
+  let v = Math.round((CFG[k] + d * st) * 100) / 100;
+  v = Math.min(hi, Math.max(lo, v));
+  if (k === 'fpMax' && v < CFG.fpMin + 1) return;
+  if (k === 'fpMin' && v > CFG.fpMax - 1) return;
+  CFG[k] = v; S.cfg[k] = v; save(); renderCfg();
+}
+
 // ---------- wiring ----------
 buildSetup();
 renderSetup();
@@ -651,6 +750,12 @@ $('sumHist').onclick = () => { S.histPos = S.pos; renderHistory(); show('history
 $('sumDone').onclick = () => { renderSetup(); show('setup'); };
 $('histBack').onclick = () => { renderSetup(); show('setup'); };
 $('csvBtn').onclick = exportCsv;
+$('cfgBtn').onclick = () => { renderCfg(); show('settings'); };
+$('cfgList').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) stepCfg(b.dataset.k, +b.dataset.d); });
+$('cfgReset').onclick = () => { for (const [k] of EDIT) CFG[k] = DEFAULTS[k]; S.cfg = {}; save(); renderCfg(); };
+$('cfgBack').onclick = () => { renderSetup(); show('setup'); };
+$('calTog').onclick = () => { S.forceCal = !S.forceCal; save(); renderSetup(); };
+$('baseTog').onclick = () => { S.forceBase = !S.forceBase; save(); renderSetup(); };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // test hook (used by the headless check only)
