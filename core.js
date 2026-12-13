@@ -1,0 +1,203 @@
+// Pure logic for the Go/No-Go trainer: no DOM, no audio, no camera.
+// Imported by app.js and by the node tests in ../test.
+
+export const CFG = {
+  goRatio: 0.75,
+  blocks: 3,
+  blockSec: 120,
+  restSec: 60,
+  baselineReps: 10,
+  fpMin: 2, fpMax: 6, fpMean: 1.5,   // foreperiod: 2 s + exponential, truncated at 6 s (near-flat hazard)
+  prepGapMin: 0.3, prepGapMax: 1.2,  // prep tone -> cue
+  prepSeenSec: 0.6,                  // camera must see the prep start within this
+  stepDown: 10, stepUp: 40,          // ms; converges on 80% on time
+  capOver: 100,                      // deadline never looser than baseline + 100 ms
+  startFactor: 1.15,                 // first-ever deadline = baseline x 1.15
+  floorFactor: 0.7,                  // and never tighter than baseline x 0.7
+  slowLimit: 60,                     // ms; session median Go time over baseline -> flagged
+  anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
+};
+
+export const TESTS = {
+  arm:        { label: 'Arm only',             sub: 'Direct extension, feet planted', prep: false, lunge: false },
+  dis:        { label: 'Disengage + extend',   sub: 'Feet planted',                   prep: false, lunge: false },
+  prep_arm:   { label: 'Prep + arm',           sub: 'Prep tone, prep, then the cue',  prep: true,  lunge: false },
+  lunge:      { label: 'Advance-lunge',        sub: 'Arm before foot',                prep: false, lunge: true },
+  prep_lunge: { label: 'Prep + advance-lunge', sub: 'Prep, then advance-lunge',       prep: true,  lunge: true },
+};
+
+export const PREPS = ['Octave feint', 'Beat in 6', 'Step, arm still', 'Half-lunge'];
+
+export function foreperiod(rand = Math.random) {
+  for (;;) {
+    const t = CFG.fpMin - CFG.fpMean * Math.log(1 - rand());
+    if (t <= CFG.fpMax) return t;
+  }
+}
+
+export function uniform(a, b, rand = Math.random) { return a + (b - a) * rand(); }
+
+export function median(a) {
+  const v = a.filter(x => Number.isFinite(x)).sort((x, y) => x - y);
+  if (!v.length) return NaN;
+  const m = v.length >> 1;
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+}
+
+export function quantile(a, q) {
+  const v = a.filter(x => Number.isFinite(x)).sort((x, y) => x - y);
+  if (!v.length) return NaN;
+  return v[Math.min(v.length - 1, Math.floor(q * v.length))];
+}
+
+export function meanSd(a) {
+  const n = a.length;
+  if (!n) return { mean: 0, sd: 0 };
+  const mean = a.reduce((s, x) => s + x, 0) / n;
+  const sd = Math.sqrt(a.reduce((s, x) => s + (x - mean) ** 2, 0) / n);
+  return { mean, sd };
+}
+
+export function initialDeadline(baseline, saved) {
+  const cap = baseline + CFG.capOver;
+  const floor = baseline * CFG.floorFactor;
+  const d = Number.isFinite(saved) ? saved : Math.round(baseline * CFG.startFactor);
+  return Math.round(Math.min(cap, Math.max(floor, d)));
+}
+
+export function nextDeadline(d, onTime, baseline) {
+  const n = onTime ? d - CFG.stepDown : d + CFG.stepUp;
+  return Math.round(Math.min(baseline + CFG.capOver, Math.max(baseline * CFG.floorFactor, n)));
+}
+
+// Hit threshold between the quietest target hit and the loudest lunge landing
+// (or a noise-based floor for arm-only tests). Values are high-band peak power.
+export function hitThreshold(hitPeaks, landPeaks, noise, cueLeak = 0) {
+  if (hitPeaks.length < 3) return { ok: false, why: 'too few hits heard' };
+  const hmin = Math.min(...hitPeaks);
+  const floor = Math.max(noise * 6, cueLeak * 3);
+  const lmax = landPeaks.length ? Math.max(...landPeaks, floor) : floor;
+  if (hmin < lmax * 2) return { ok: false, why: landPeaks.length ? 'landings as loud as hits' : 'hits too quiet' };
+  return { ok: true, thr: Math.sqrt(hmin * lmax) };
+}
+
+// First time a series crosses thr and stays over it for `hold` consecutive samples.
+// series: arrays t[], v[] (same length, t ascending)
+export function onset(t, v, thr, t0, t1, hold = 2) {
+  let run = 0;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] < t0) continue;
+    if (t[i] > t1) break;
+    if (v[i] > thr) { run++; if (run >= hold) return t[i - hold + 1]; } else run = 0;
+  }
+  return null;
+}
+
+export function anyOver(t, v, thr, t0, t1) {
+  for (let i = 0; i < t.length; i++) if (t[i] >= t0 && t[i] <= t1 && v[i] > thr) return true;
+  return false;
+}
+
+// Hits = upward crossings of thr in a peak-power series, with a refractory period.
+export function crossings(t, v, thr, t0, t1, refractory = 0.12, ignore = []) {
+  const out = [];
+  let last = -Infinity, prevOver = false;
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] < t0 || t[i] > t1) { prevOver = false; continue; }
+    const over = v[i] > thr && !ignore.some(([a, b]) => t[i] >= a && t[i] <= b);
+    if (over && !prevOver && t[i] - last >= refractory) { out.push(t[i]); last = t[i]; }
+    prevOver = over;
+  }
+  return out;
+}
+
+export function peakIn(t, v, t0, t1) {
+  let m = 0;
+  for (let i = 0; i < t.length; i++) if (t[i] >= t0 && t[i] <= t1 && v[i] > m) m = v[i];
+  return m;
+}
+
+// Choose a zone (cell bounding box) from per-cell motion scores.
+// score: Float32Array gw*gh (motion during the action minus still noise).
+// rows limits the search to [r0, r1) rows. Returns {c0,r0,c1,r1} inclusive-exclusive, or null.
+export function pickZone(score, gw, gh, { r0 = 0, r1 = gh, exclude = null, frac = 0.35, pad = 1 } = {}) {
+  let best = -1, bi = -1;
+  const inEx = (c, r) => exclude && c >= exclude.c0 && c < exclude.c1 && r >= exclude.r0 && r < exclude.r1;
+  for (let r = r0; r < r1; r++) for (let c = 0; c < gw; c++) {
+    const s = score[r * gw + c];
+    if (!inEx(c, r) && s > best) { best = s; bi = r * gw + c; }
+  }
+  if (bi < 0 || best <= 0) return null;
+  const lim = best * frac;
+  const seen = new Uint8Array(gw * gh);
+  const stack = [bi];
+  seen[bi] = 1;
+  let c0 = gw, c1 = -1, rr0 = gh, rr1 = -1, n = 0;
+  while (stack.length) {
+    const i = stack.pop();
+    const c = i % gw, r = (i / gw) | 0;
+    n++;
+    c0 = Math.min(c0, c); c1 = Math.max(c1, c); rr0 = Math.min(rr0, r); rr1 = Math.max(rr1, r);
+    for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) {
+      const nc = c + dc, nr = r + dr;
+      if (nc < 0 || nc >= gw || nr < r0 || nr >= r1) continue;
+      const j = nr * gw + nc;
+      if (seen[j] || inEx(nc, nr) || score[j] < lim) continue;
+      seen[j] = 1;
+      stack.push(j);
+    }
+  }
+  return {
+    c0: Math.max(0, c0 - pad), c1: Math.min(gw, c1 + 1 + pad),
+    r0: Math.max(r0, rr0 - pad), r1: Math.min(r1, rr1 + 1 + pad), cells: n,
+  };
+}
+
+export function zoneMean(cells, gw, z) {
+  let s = 0, n = 0;
+  for (let r = z.r0; r < z.r1; r++) for (let c = z.c0; c < z.c1; c++) { s += cells[r * gw + c]; n++; }
+  return n ? s / n : 0;
+}
+
+// Score a Go rep. All times in seconds on one timeline; returns ms values.
+export function scoreGo({ cueT, hitT, deadline }) {
+  if (hitT == null) return { result: deadline == null ? 'miss' : 'late', rt: null, onTime: false };
+  const rt = Math.round((hitT - cueT) * 1000);
+  if (rt < CFG.anticipateMs) return { result: 'false', why: 'guessed', rt, onTime: false };
+  if (deadline == null) return { result: 'ok', rt, onTime: true };
+  return rt <= deadline ? { result: 'ontime', rt, onTime: true } : { result: 'late', rt, onTime: false };
+}
+
+export function summarize(reps, baseline) {
+  const go = reps.filter(r => r.cue === 'go' && r.phase === 'block');
+  const nogo = reps.filter(r => r.cue === 'nogo' && r.phase === 'block');
+  const early = reps.filter(r => r.phase === 'block' && r.result === 'early').length;
+  const goRt = go.filter(r => r.rt != null && r.result !== 'false').map(r => r.rt);
+  const med = median(goRt);
+  const lunge = go.filter(r => r.armMs != null && r.footMs != null);
+  const s = {
+    goN: go.length,
+    onTime: go.filter(r => r.result === 'ontime').length,
+    late: go.filter(r => r.result === 'late').length,
+    goFalse: go.filter(r => r.result === 'false').length,
+    nogoN: nogo.length,
+    nogoOk: nogo.filter(r => r.result === 'correct').length,
+    nogoFalse: nogo.filter(r => r.result === 'false').length,
+    early,
+    voids: reps.filter(r => r.result === 'void').length,
+    medianGo: Number.isFinite(med) ? Math.round(med) : null,
+    medianStart: Math.round(median(go.map(r => r.armMs))) || null,
+    armFirst: lunge.filter(r => r.armMs < r.footMs).length,
+    armFirstN: lunge.length,
+  };
+  s.slowing = s.medianGo != null && baseline ? s.medianGo - baseline : null;
+  s.flagged = s.slowing != null && s.slowing > CFG.slowLimit;
+  return s;
+}
+
+export function toCsv(rows) {
+  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms'];
+  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline'];
+  const esc = x => (x == null ? '' : /[",\n]/.test(String(x)) ? '"' + String(x).replace(/"/g, '""') + '"' : String(x));
+  return [cols.join(',')].concat(rows.map(r => keys.map(k => esc(r[k])).join(','))).join('\n') + '\n';
+}
