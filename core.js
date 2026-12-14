@@ -16,6 +16,7 @@ export const CFG = {
   floorFactor: 0.7,                  // and never tighter than baseline x 0.7
   slowLimit: 60,                     // ms; session median Go time over baseline -> flagged
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
+  hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
 };
 
 export const TESTS = {
@@ -72,13 +73,18 @@ export function nextDeadline(d, onTime, baseline) {
 
 // Hit threshold between the quietest target hit and the loudest lunge landing
 // (or a noise-based floor for arm-only tests). Values are high-band peak power.
-export function hitThreshold(hitPeaks, landPeaks, noise, cueLeak = 0) {
+// Margin multiplier for a sensitivity setting: 3 = 1 (quietest hit >= 12x noise), 5 = 0.35 (>= 4x).
+export const hitMargin = s => [2, 1.4, 1, 0.6, 0.35][Math.min(5, Math.max(1, Math.round(s))) - 1];
+
+export function hitThreshold(hitPeaks, landPeaks, noise, cueLeak = 0, m = 1) {
   if (hitPeaks.length < 3) return { ok: false, why: 'too few hits heard' };
   const hmin = Math.min(...hitPeaks);
-  const floor = Math.max(noise * 6, cueLeak * 3);
+  const floor = Math.max(noise * 6 * m, cueLeak * 3 * m);
   const lmax = landPeaks.length ? Math.max(...landPeaks, floor) : floor;
-  if (hmin < lmax * 2) return { ok: false, why: landPeaks.length ? 'landings as loud as hits' : 'hits too quiet' };
-  return { ok: true, thr: Math.sqrt(hmin * lmax) };
+  const ratio = Math.round(hmin / noise);
+  if (hmin < lmax * 2) return { ok: false, ratio, quiet: !landPeaks.length || Math.max(...landPeaks) < floor,
+    why: landPeaks.length && Math.max(...landPeaks) >= floor ? 'landings as loud as hits' : 'hits too quiet' };
+  return { ok: true, ratio, thr: Math.sqrt(hmin * lmax) };
 }
 
 // First time a series crosses thr and stays over it for `hold` consecutive samples.

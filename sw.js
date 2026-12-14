@@ -1,5 +1,5 @@
 // Offline cache. Bump VERSION with every upload so phones pick up the new files.
-const VERSION = 'gng-3';
+const VERSION = 'gng-4';
 const FILES = ['./', 'index.html', 'app.js', 'core.js', 'worklet.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -24,6 +24,7 @@ const EDIT = [
   ['baselineReps', 'Baseline reps', 6, 20, 2, v => String(v), 'All-Go reps when measuring a baseline'],
   ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
   ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
+  ['hitSens', 'Hit sensitivity', 1, 5, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Highest'][v - 1], 'Raise if set-up says hits too quiet. Takes effect at the next Recalibrate'],
   ['slowLimit', 'Slowing limit', 30, 120, 10, v => '+' + v + ' ms', 'Over baseline: session flagged, deadline gain discarded'],
 ];
 S.cfg = S.cfg || {};
@@ -345,8 +346,9 @@ async function measureHitsZones(stillMean, lunge) {
       const w0 = at + CAL.L + 0.12, w1 = at + CAL.L + 2.0;
       await waitMic(w1);
       const pk = peakIn(A.t, A.hp, w0, w1);
-      const h = crossings(A.t, A.hp, Math.max(pk * 0.3, CAL.noiseHp * 4), w0, w1);
-      if (pk > CAL.noiseHp * 6 && h.length) {
+      const m = hitMargin(CFG.hitSens);
+      const h = crossings(A.t, A.hp, Math.max(pk * 0.3, CAL.noiseHp * 4 * m), w0, w1);
+      if (pk > CAL.noiseHp * 6 * m && h.length) {
         hitPeaks.push(peakIn(A.t, A.hp, h[0], h[0] + 0.03));
         accum(armScore, at, h[0] - CAL.L); nArm++;
         $('calStatus').textContent = `Hit ${hitPeaks.length} heard`;
@@ -369,17 +371,21 @@ async function measureHitsZones(stillMean, lunge) {
       }
       dots(3, 3);
     }
-    const th = hitThreshold(hitPeaks, landPeaks, CAL.noiseHp, CAL.leak);
+    const th = hitThreshold(hitPeaks, landPeaks, CAL.noiseHp, CAL.leak, hitMargin(CFG.hitSens));
     const arm = nArm ? pickZone(armScore, CAM.gw, CAM.gh) : null;
     const foot = lunge && nFoot ? pickZone(footScore, CAM.gw, CAM.gh, { r0: Math.floor(CAM.gh * 0.6), exclude: arm }) : null;
     let why = !th.ok ? th.why : !arm ? 'arm not seen' : lunge && !foot ? 'front foot not seen' : null;
     CAL.warn = '';
     if (why && attempt >= 3 && !th.ok && hitPeaks.length >= 3 && arm && (!lunge || foot)) {
-      CAL.thr = Math.min(...hitPeaks) * 0.5; CAL.warn = 'Landings may count as hits: use a harder target or a softer floor.';
+      CAL.thr = Math.min(...hitPeaks) * 0.5;
+      CAL.warn = th.quiet ? `Hits only ${th.ratio}x room noise: noise may count as hits. Quieter room, or raise Hit sensitivity.`
+        : 'Landings may count as hits: use a harder target or a softer floor.';
       why = null;
     } else if (th.ok) CAL.thr = th.thr;
     if (why) {
-      if (attempt >= 3) throw new Error(`Set-up failed: ${why}.`);
+      const detail = th.quiet && th.ratio != null ? ` Hits ${th.ratio}x room noise at sensitivity ${CFG.hitSens}. Raise Hit sensitivity in Settings, hit harder, or quiet the room.` : '';
+      if (attempt >= 3) throw new Error(`Set-up failed: ${why}.${detail}`);
+      $('calStatus').textContent = `Again: ${why}.${detail}`;
       await speak(`Again. ${why}.`);
       continue;
     }
@@ -419,7 +425,7 @@ async function prepare() {
   if (!full) {
     zoneThresholds();
     drawZones();
-    const louder = CAL.noiseHp * 6 > CAL.thr;
+    const louder = CAL.noiseHp * 6 * hitMargin(CFG.hitSens) > CAL.thr;
     calUi('Ready', `Saved set-up from ${new Date(saved.ts).toLocaleDateString()}. Phone must be where it was. If the boxes are off your arm, Cancel and tick Recalibrate.`,
       louder ? 'Room is louder than at set-up: recalibrate if noise counts as hits.' : `Round trip ${Math.round(CAL.L * 1000)} ms`);
     await sleep(1500);
