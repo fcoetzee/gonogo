@@ -19,8 +19,10 @@ export const CFG = {
   refSessions: 3,                    // sessions in the slowing reference
   abortPct: 0.2,                     // share of block Go cues that turn into ABORT, when aborts are on
   abortStart: 150, abortStep: 15, abortMin: 60,  // ms after Go; +step when you stop, -step when you hit through
+  gateNogo: 8, gateMin: 4, gateHeld: 0.7,   // deadline tightens only if >= 70% of the last 8 No-Go were held
   warmReps: 8, warmSkip: 2,          // all-Go extension block at the start of every session; first 2 are warm-up
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
+  hitHz: 2500,                       // hit band starts here (high-pass cutoff)
   hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
 };
 
@@ -180,7 +182,7 @@ export function scoreGo({ cueT, hitT, deadline }) {
 }
 
 export function summarize(reps, baseline) {
-  const go = reps.filter(r => r.cue === 'go' && r.phase === 'block');
+  const go = reps.filter(r => r.cue === 'go' && r.phase === 'block' && r.result !== 'void');
   const nogo = reps.filter(r => r.cue === 'nogo' && r.phase === 'block');
   const early = reps.filter(r => r.phase === 'block' && r.result === 'early').length;
   const goRt = go.filter(r => r.rt != null && r.result !== 'false').map(r => r.rt);
@@ -195,7 +197,8 @@ export function summarize(reps, baseline) {
     nogoOk: nogo.filter(r => r.result === 'correct').length,
     nogoFalse: nogo.filter(r => r.result === 'false').length,
     early,
-    voids: reps.filter(r => r.result === 'void').length,
+    voids: reps.filter(r => r.phase === 'block' && r.result === 'void' && r.why !== 'hit not heard').length,
+    unheard: reps.filter(r => r.phase === 'block' && r.why === 'hit not heard').length,
     abortN: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result !== 'beat').length,
     abortOk: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result === 'stopped').length,
     abortBeat: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result === 'beat').length,
@@ -235,9 +238,16 @@ export function todayRef(reps) {
   return { rt: Number.isFinite(rt) ? Math.round(rt) : null, move: mv.length >= 3 ? Math.round(median(mv)) : null, n: ok.length };
 }
 
+// Deadline may tighten only while No-Go is being held: last gateNogo No-Go reps, at least gateMin of them.
+export function nogoGateOk(reps) {
+  const ng = reps.filter(r => r.phase === 'block' && r.cue === 'nogo').slice(-CFG.gateNogo);
+  if (ng.length < CFG.gateMin) return true;
+  return ng.filter(r => r.result === 'correct').length / ng.length >= CFG.gateHeld;
+}
+
 export function toCsv(rows) {
-  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms', 'sensitivity', 'noise_x_thr', 'peak_x_thr', 'sounds', 'abort_ms'];
-  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline', 'sens', 'noiseX', 'peakX', 'sounds', 'abortMs'];
+  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms', 'sensitivity', 'noise_x_thr', 'peak_x_thr', 'sounds', 'abort_ms', 'hit_hz'];
+  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline', 'sens', 'noiseX', 'peakX', 'sounds', 'abortMs', 'hitHz'];
   const esc = x => (x == null ? '' : /[",\n]/.test(String(x)) ? '"' + String(x).replace(/"/g, '""') + '"' : String(x));
   return [cols.join(',')].concat(rows.map(r => keys.map(k => esc(r[k])).join(','))).join('\n') + '\n';
 }

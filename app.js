@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, hitMargin, judge, todayRef, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, judge, todayRef, nogoGateOk, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -8,6 +8,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- storage ----------
 const LS = 'gng.v1';
+const APP_VERSION = 'v9';
+let micNode = null;
+const setHitBand = () => { if (micNode) micNode.port.postMessage({ f0: CFG.hitHz }); };
 let db;
 try { db = JSON.parse(localStorage.getItem(LS)) || {}; } catch { db = {}; }
 db.settings = Object.assign({ pos: 'front', test: 'arm', prepAction: PREPS[0], nogo: 'hold', sideCam: 'user', histPos: 'front' }, db.settings);
@@ -24,6 +27,7 @@ const EDIT = [
   ['baselineReps', 'Baseline reps', 6, 20, 2, v => String(v), 'All-Go reps when measuring a baseline'],
   ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
   ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
+  ['hitHz', 'Hit band from', 1000, 4000, 500, v => (v / 1000) + ' kHz', 'Sounds below this are ignored. Lower catches dull hits but lets in landings and voices. A change means a new set-up'],
   ['hitSens', 'Hit sensitivity', 1, 6, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Higher', 'Max'][v - 1], 'Raise if hits are missed. Takes effect at the next Recalibrate'],
   ['abortPct', 'Abort share', 0.05, 0.5, 0.05, v => Math.round(v * 100) + '% of Go', 'When Aborts are on (setup screen): Go cues that turn into a red ABORT'],
   ['abortMs', 'Abort delay', 60, 400, 10, v => v + ' ms', 'This test: ABORT this long after GO. Then adapts: +15 ms after each stop, −15 after each hit through'],
@@ -107,7 +111,8 @@ async function startAudio() {
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
   });
   const src = ac.createMediaStreamSource(micStream);
-  const node = new AudioWorkletNode(ac, 'mic-processor');
+  const node = micNode = new AudioWorkletNode(ac, 'mic-processor');
+  setHitBand();
   node.port.onmessage = e => {
     const b = e.data;
     for (let i = 0; i < b.length; i += 3) { A.t.push(b[i]); A.hp.push(b[i + 1]); A.full.push(b[i + 2]); }
@@ -391,7 +396,7 @@ async function measureHitsZones(stillMean, lunge) {
       }
       dots(3, 3);
     }
-    const th = hitThreshold(hitPeaks, landPeaks, CAL.noiseHp, CAL.leak, hitMargin(CFG.hitSens));
+    const th = hitThreshold(hitPeaks, landPeaks, CAL.noiseHp, S.pos === 'side' ? CAL.leak : 0, hitMargin(CFG.hitSens));
     const arm = nArm ? pickZone(armScore, CAM.gw, CAM.gh) : null;
     const foot = lunge && nFoot ? pickZone(footScore, CAM.gw, CAM.gh, { r0: Math.floor(CAM.gh * 0.6), exclude: arm }) : null;
     let why = !th.ok ? th.why : !arm ? 'arm not seen' : lunge && !foot ? 'front foot not seen' : null;
@@ -420,22 +425,24 @@ function zoneThresholds() {
   CAL.allThr = zoneThr(ALL(), CAL.still);
 }
 
-const KEEP = ['ts', 'thr', 'arm', 'foot', 'lunge', 'gw', 'gh', 'warn', 'noiseHp'];
+const KEEP = ['ts', 'thr', 'arm', 'foot', 'lunge', 'gw', 'gh', 'warn', 'noiseHp', 'hitHz'];
 function savedCal() {
   const c = db.cal && db.cal[S.pos];
   if (!c) return null;
   if (TESTS[S.test].lunge && !c.lunge) return null;
+  if ((c.hitHz || 2500) !== CFG.hitHz) return null;   // set up for another hit band
   return c;
 }
 
 // Full set-up when asked (or nothing saved); otherwise reuse hits and zones and only re-measure noise and timing.
 async function prepare() {
   show('calib');
+  setHitBand();
   const T = TESTS[S.test];
   const saved = savedCal();
   const full = S.forceCal || !saved || saved.gw !== CAM.gw || saved.gh !== CAM.gh;
   $('calMode').textContent = S.pos.toUpperCase() + (full ? ' · CALIBRATE' : ' · SAVED SET-UP');
-  CAL = full ? {} : { thr: saved.thr, arm: saved.arm, foot: saved.foot, lunge: saved.lunge, warn: saved.warn };
+  CAL = full ? { hitHz: CFG.hitHz } : { hitHz: CFG.hitHz, thr: saved.thr, arm: saved.arm, foot: saved.foot, lunge: saved.lunge, warn: saved.warn };
   $('ovl').getContext('2d').clearRect(0, 0, 9999, 9999);
   dots(0, 0);
   if (!full) drawZones();
@@ -549,7 +556,7 @@ async function repInner({ phase, block, deadline }) {
   // the window. ms from the cue (negative = before it) : loudness as a multiple of the threshold.
   {
     const lo = CAL.thr * 0.25, w0 = m0, w1 = winEnd + CAL.L;
-    rec.sens = CFG.hitSens;
+    rec.sens = CFG.hitSens; rec.hitHz = CFG.hitHz;
     rec.noiseX = +(CAL.noiseHp / CAL.thr).toFixed(2);
     rec.peakX = +(peakIn(A.t, A.hp, cueT + CAL.L + 0.2, w1) / CAL.thr).toFixed(2);
     rec.sounds = crossings(A.t, A.hp, lo, w0, w1, 0.12, ignore)
@@ -585,6 +592,8 @@ async function repInner({ phase, block, deadline }) {
     save();
     return finishRep(rec, res, why);
   }
+  // Arm seen moving but no hit heard: almost always a hit the microphone missed. Void, no deadline change.
+  if (cue === 'go' && hitT == null && rec.armMs != null) return finishRep(rec, 'void', 'hit not heard');
   if (cue === 'go') {
     const r = scoreGo({ cueT, hitT, deadline });
     rec.rt = r.rt;
@@ -609,7 +618,7 @@ async function finishRep(rec, result, why) {
     case 'stopped': say = 'Stopped'; show = `Abort: stopped · ${rec.abortMs} ms`; break;
     case 'beat': say = 'Too quick for the abort'; show = `Hit before the abort (${rec.abortMs} ms)`; break;
     case 'early': say = 'Early'; show = 'Early: hit before the cue'; break;
-    case 'void': say = 'No prep'; show = 'No prep seen: rep void'; break;
+    case 'void': say = why === 'hit not heard' ? 'Hit not heard' : 'No prep'; show = why === 'hit not heard' ? 'Hit not heard: rep void' : 'No prep seen: rep void'; break;
     default: say = 'Good'; show = 'Held: good';
   }
   if (T.lunge && rec.cue === 'go' && rec.armMs != null && rec.footMs != null) {
@@ -698,11 +707,16 @@ async function session() {
       while (performance.now() - t0 < CFG.blockSec * 1000) {
         const left = Math.max(0, CFG.blockSec - (performance.now() - t0) / 1000);
         $('runTime').textContent = `${Math.floor(left / 60)}:${String(Math.floor(left % 60)).padStart(2, '0')} left`;
-        $('dlRun').textContent = `${deadline} ms`;
+        $('dlRun').textContent = `${deadline} ms` + (run.gated ? ' · held: No-Go under 70%' : '');
         const r = await doRep({ phase: 'block', block: b, deadline });
         if (!r) continue;
         reps.push(r);
-        if (r.cue === 'go' && (r.result === 'ontime' || r.result === 'late')) deadline = nextDeadline(deadline, r.result === 'ontime', baseline);
+        if (r.cue === 'go' && (r.result === 'ontime' || r.result === 'late')) {
+          const gate = nogoGateOk(reps);
+          if (r.result === 'late' || gate) deadline = nextDeadline(deadline, r.result === 'ontime', baseline);
+          run.gated = !gate;
+        }
+        $('dlRun').textContent = `${deadline} ms` + (run.gated ? ' · held: No-Go under 70%' : '');
         counters(reps);
       }
       blocksDone = b;
@@ -746,7 +760,7 @@ async function splash(title, lines, secs, say) {
 
 async function rest(b, br, today) {
   idle('Rest', '');
-  const go = br.filter(r => r.cue === 'go'), ng = br.filter(r => r.cue === 'nogo');
+  const go = br.filter(r => r.cue === 'go' && r.result !== 'void'), ng = br.filter(r => r.cue === 'nogo');
   const on = go.filter(r => r.result === 'ontime').length, held = ng.filter(r => r.result === 'correct').length;
   const med = median(go.filter(r => r.rt != null && r.result !== 'false').map(r => r.rt));
   const cost = Number.isFinite(med) && today && today.rt != null ? Math.round(med) - today.rt : null;
@@ -815,6 +829,7 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
   if (T.lunge) rows.push(['Arm first', `${s.armFirst} / ${s.armFirstN}`]);
   if (T.prep) rows.push(['Void (no prep seen)', s.voids]);
+  rows.push(['Hits not heard (void)', s.unheard]);
   if (s.abortN || s.abortBeat) rows.push(['Aborts stopped', `${s.abortOk} / ${s.abortN} (${pct(s.abortOk, s.abortN)}) · abort at ${db.keys[k].abortMs} ms`]);
   $('sumList').innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${b}</b></div>`).join('');
   $('sumNote').textContent = (s.flagged
@@ -918,14 +933,14 @@ $('cfgBack').onclick = () => {
     run.inCfg = false;
     show('run');
     if (run.splashOn) $('splash').classList.add('on');
-    if (CFG.hitSens !== run.sensAtPause) $('ovText').textContent = 'Hit sensitivity changed: Recalibrate to apply it.';
+    if (CFG.hitSens !== run.sensAtPause || CFG.hitHz !== run.hzAtPause) $('ovText').textContent = 'Hit detection changed: Recalibrate to apply it.';
     $('overlay').classList.add('on');
     return;
   }
   renderSetup(); show('setup');
 };
 $('ovCfg').onclick = () => {
-  run.inCfg = true; run.sensAtPause = CFG.hitSens;
+  run.inCfg = true; run.sensAtPause = CFG.hitSens; run.hzAtPause = CFG.hitHz;
   run.splashOn = $('splash').classList.contains('on');
   $('overlay').classList.remove('on'); $('splash').classList.remove('on');
   renderCfg(); show('settings');
@@ -934,6 +949,7 @@ $('ovRecal').onclick = () => { run.recal = true; };
 $('calTog').onclick = () => { S.forceCal = !S.forceCal; save(); renderSetup(); };
 $('baseTog').onclick = () => { S.forceBase = !S.forceBase; save(); renderSetup(); };
 $('abortTog').onclick = () => { S.aborts = !S.aborts; save(); renderSetup(); };
+$('appVer').textContent = APP_VERSION;
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // test hook (used by the headless check only)
