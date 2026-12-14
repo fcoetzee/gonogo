@@ -25,12 +25,17 @@ const EDIT = [
   ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
   ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
   ['hitSens', 'Hit sensitivity', 1, 6, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Higher', 'Max'][v - 1], 'Raise if hits are missed. Takes effect at the next Recalibrate'],
-  ['abortPct', 'Abort cues', 0, 0.5, 0.05, v => (v ? Math.round(v * 100) + '% of Go' : 'Off'), 'Go, then red ABORT a moment later: pull back, do not hit. The delay adapts'],
+  ['abortPct', 'Abort share', 0.05, 0.5, 0.05, v => Math.round(v * 100) + '% of Go', 'When Aborts are on (setup screen): Go cues that turn into a red ABORT'],
+  ['abortMs', 'Abort delay', 60, 400, 10, v => v + ' ms', 'This test: ABORT this long after GO. Then adapts: +15 ms after each stop, −15 after each hit through'],
   ['slowLimit', 'Slowing limit', 20, 100, 10, v => '+' + v + ' ms', 'Go time over your last 3 sessions: session flagged, deadline gain discarded'],
 ];
 S.cfg = S.cfg || {};
 if (!S.cfgV2) { delete S.cfg.slowLimit; S.cfgV2 = true; }
-for (const [k] of EDIT) if (Number.isFinite(S.cfg[k])) CFG[k] = S.cfg[k];
+if (S.aborts == null) { S.aborts = S.cfg.abortPct > 0; if (!(S.cfg.abortPct > 0)) delete S.cfg.abortPct; }
+// Abort delay lives per test (it adapts); everything else in EDIT is global CFG.
+const abortMsNow = () => (db.keys[`${S.pos}|${S.test}`] || {}).abortMs || CFG.abortStart;
+const cfgVal = k => (k === 'abortMs' ? abortMsNow() : CFG[k]);
+for (const [k] of EDIT) if (k !== 'abortMs' && Number.isFinite(S.cfg[k])) CFG[k] = S.cfg[k];
 const save = () => localStorage.setItem(LS, JSON.stringify(db));
 const keyOf = () => `${S.pos}|${S.test}`;
 
@@ -77,6 +82,9 @@ function renderSetup() {
   $('baseTog').setAttribute('aria-pressed', String(!!S.forceBase || !(k && k.baseline)));
   $('baseTog').disabled = !(k && k.baseline);
   $('baseTog').textContent = k && k.baseline ? 'New baseline' : 'Needed';
+  $('abortTog').setAttribute('aria-pressed', String(!!S.aborts));
+  $('abortTog').textContent = S.aborts ? 'Aborts on' : 'Add aborts';
+  $('abortInfo').textContent = S.aborts ? `${Math.round(CFG.abortPct * 100)}% of Go · ABORT ${abortMsNow()} ms after GO (this test)` : 'off: red ABORT after some Go cues';
   $('dlNow').textContent = k && k.deadline ? `${k.deadline} ms (last saved)` : 'set by baseline';
   const last = db.sessions.filter(s => s.pos === S.pos && s.test === S.test).pop();
   $('lastLine').textContent = last
@@ -515,7 +523,7 @@ async function repInner({ phase, block, deadline }) {
   if (S.pos === 'side') ignore.push([cueT + CAL.L, cueT + CAL.L + 0.2]);
   // Abort: some block Go cues are followed by a red ABORT after an adaptive delay.
   let abortT = null;
-  if (cue === 'go' && phase === 'block' && CFG.abortPct > 0 && Math.random() < CFG.abortPct) {
+  if (cue === 'go' && phase === 'block' && S.aborts && Math.random() < CFG.abortPct) {
     const key = db.keys[keyOf()] = db.keys[keyOf()] || {};
     rec.cue = 'abort';
     rec.abortMs = key.abortMs || CFG.abortStart;
@@ -877,12 +885,13 @@ async function exportCsv() {
 function renderCfg() {
   $('cfgList').innerHTML = EDIT.map(([k, lab, lo, hi, st, fmt, sub]) =>
     `<div class="kv" style="align-items:center"><span><span style="display:block">${lab}</span><span class="mu" style="font-size:12px">${sub}</span></span>` +
-    `<span class="step"><button data-k="${k}" data-d="-1" ${CFG[k] <= lo + 1e-9 ? 'disabled' : ''}>−</button><b>${fmt(CFG[k])}</b><button data-k="${k}" data-d="1" ${CFG[k] >= hi - 1e-9 ? 'disabled' : ''}>+</button></span></div>`).join('');
+    `<span class="step"><button data-k="${k}" data-d="-1" ${cfgVal(k) <= lo + 1e-9 ? 'disabled' : ''}>−</button><b>${fmt(cfgVal(k))}</b><button data-k="${k}" data-d="1" ${cfgVal(k) >= hi - 1e-9 ? 'disabled' : ''}>+</button></span></div>`).join('');
 }
 function stepCfg(k, d) {
   const [, , lo, hi, st] = EDIT.find(e => e[0] === k);
-  let v = Math.round((CFG[k] + d * st) * 100) / 100;
+  let v = Math.round((cfgVal(k) + d * st) * 100) / 100;
   v = Math.min(hi, Math.max(lo, v));
+  if (k === 'abortMs') { const kk = `${S.pos}|${S.test}`; db.keys[kk] = db.keys[kk] || {}; db.keys[kk].abortMs = v; save(); renderCfg(); return; }
   if (k === 'fpMax' && v < CFG.fpMin + 1) return;
   if (k === 'fpMin' && v > CFG.fpMax - 1) return;
   CFG[k] = v; S.cfg[k] = v; save(); renderCfg();
@@ -903,7 +912,7 @@ $('histBack').onclick = () => { renderSetup(); show('setup'); };
 $('csvBtn').onclick = exportCsv;
 $('cfgBtn').onclick = () => { renderCfg(); show('settings'); };
 $('cfgList').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) stepCfg(b.dataset.k, +b.dataset.d); });
-$('cfgReset').onclick = () => { for (const [k] of EDIT) CFG[k] = DEFAULTS[k]; S.cfg = {}; save(); renderCfg(); };
+$('cfgReset').onclick = () => { for (const [k] of EDIT) if (k !== 'abortMs') CFG[k] = DEFAULTS[k]; S.cfg = {}; save(); renderCfg(); };
 $('cfgBack').onclick = () => {
   if (run.active && run.inCfg) {
     run.inCfg = false;
@@ -924,6 +933,7 @@ $('ovCfg').onclick = () => {
 $('ovRecal').onclick = () => { run.recal = true; };
 $('calTog').onclick = () => { S.forceCal = !S.forceCal; save(); renderSetup(); };
 $('baseTog').onclick = () => { S.forceBase = !S.forceBase; save(); renderSetup(); };
+$('abortTog').onclick = () => { S.aborts = !S.aborts; save(); renderSetup(); };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // test hook (used by the headless check only)

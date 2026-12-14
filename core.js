@@ -17,7 +17,7 @@ export const CFG = {
   slowLimit: 40,                     // ms; session median Go time over the median of your last 3 sessions -> flagged
   moveLimit: 30,                     // ms; median arm movement time over the baseline's -> flagged
   refSessions: 3,                    // sessions in the slowing reference
-  abortPct: 0,                       // share of block Go cues that turn into ABORT a moment later (0 = off)
+  abortPct: 0.2,                     // share of block Go cues that turn into ABORT, when aborts are on
   abortStart: 150, abortStep: 15, abortMin: 60,  // ms after Go; +step when you stop, -step when you hit through
   warmReps: 8, warmSkip: 2,          // all-Go extension block at the start of every session; first 2 are warm-up
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
