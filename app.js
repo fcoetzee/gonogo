@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, hitMargin, judge, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, judge, todayRef, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -474,7 +474,7 @@ async function doRep(ph) {
 
 async function repInner({ phase, block, deadline }) {
   const T = TESTS[S.test];
-  const cue = phase === 'baseline' || Math.random() < CFG.goRatio ? 'go' : 'nogo';
+  const cue = phase === 'baseline' || phase === 'ext' || Math.random() < CFG.goRatio ? 'go' : 'nogo';
   const rec = {
     ts: new Date().toISOString(), pos: S.pos, test: S.test, prepAction: T.prep ? S.prepAction : '',
     phase, block, cue, result: null, why: '', rt: null, armMs: null, footMs: null, deadline,
@@ -572,7 +572,7 @@ async function session() {
   run = { abort: false, paused: false, active: true };
   const reps = [];
   const startTs = new Date().toISOString();
-  let baseline = null, d0 = null, deadline = null, blocksDone = 0;
+  let baseline = null, d0 = null, deadline = null, blocksDone = 0, today = null;
   try { wake = await navigator.wakeLock.request('screen'); } catch { wake = null; }
   try {
     show('calib');
@@ -612,9 +612,25 @@ async function session() {
       S.forceBase = false;
       save();
     }
+    // Extension block: all Go, same random waits. A baseline measured this session already is one.
+    const blReps = reps.filter(r => r.phase === 'baseline');
+    if (blReps.length) today = todayRef(blReps);
+    else {
+      await splash('Extension block', ['Every cue is Go.', `${CFG.warmReps} extensions. The first ${CFG.warmSkip} are warm-up.`], 5, 'Extension block. Every cue is go.');
+      const ext = [];
+      let tries = 0;
+      while (ext.length < CFG.warmReps && ++tries <= CFG.warmReps * 2) {
+        head(`Extensions ${ext.length + 1} of ${CFG.warmReps}`); $('runTime').textContent = ''; $('dlRun').textContent = 'none';
+        const r = await doRep({ phase: 'ext', block: 0, deadline: null });
+        if (!r) continue;
+        reps.push(r); ext.push(r);
+      }
+      today = todayRef(ext);
+    }
     const saved = db.keys[k] && db.keys[k].deadline;
     deadline = d0 = initialDeadline(baseline, saved);
-    await speak(`Baseline ${baseline}. Deadline ${deadline}.`);
+    await splash('Go / No-Go', [today && today.rt != null ? `Extensions today: ${today.rt} ms` : 'Extensions today: not enough clean hits', `Deadline ${deadline} ms`, `${CFG.blocks} blocks of ${Math.round(CFG.blockSec / 60 * 10) / 10} min`], 5,
+      `Go, No-Go. ${today && today.rt != null ? 'Extensions ' + today.rt + '.' : ''} Deadline ${deadline}.`);
 
     for (let b = 1; b <= CFG.blocks; b++) {
       head(`Block ${b} of ${CFG.blocks}`);
@@ -631,7 +647,7 @@ async function session() {
         counters(reps);
       }
       blocksDone = b;
-      if (b < CFG.blocks) await rest(b);
+      if (b < CFG.blocks) await rest(b, reps.filter(r => r.phase === 'block' && r.block === b), today);
     }
   } catch (e) {
     if (e !== ABORT) {
@@ -648,21 +664,51 @@ async function session() {
   run.active = false;
   $('overlay').classList.remove('on');
   try { wake && wake.release(); } catch {}
-  finish(reps, baseline, d0, deadline, blocksDone, startTs);
+  finish(reps, baseline, d0, deadline, blocksDone, startTs, today);
 }
 
-async function rest(b) {
+// Full-screen card: title, lines, countdown. Taps fall through to the run screen (pause still works).
+async function splash(title, lines, secs, say) {
+  $('spTitle').textContent = title;
+  $('spLines').innerHTML = lines.map(l => `<div>${l}</div>`).join('');
+  $('spCount').textContent = `Starts in ${secs}`;
+  $('splash').classList.add('on');
+  try {
+    if (say) await speak(say);
+    const t0 = performance.now();
+    for (;;) {
+      const left = secs - (performance.now() - t0) / 1000;
+      if (left <= 0) break;
+      $('spCount').textContent = `Starts in ${Math.ceil(left)}`;
+      try { await tick(250); } catch (e) { if (e !== SKIP) throw e; }
+    }
+  } finally { $('splash').classList.remove('on'); }
+}
+
+async function rest(b, br, today) {
   idle('Rest', '');
-  await speak(`Rest, ${CFG.restSec} seconds.`);
-  const t0 = performance.now();
-  for (;;) {
-    const left = CFG.restSec - (performance.now() - t0) / 1000;
-    if (left <= 0) break;
-    $('cueText').textContent = `Rest ${Math.ceil(left)}`;
-    $('runTime').textContent = '';
-    if (Math.ceil(left) === 10 && !rest.said) { rest.said = true; speak('Take guard'); }
-    try { await tick(250); } catch (e) { if (e !== SKIP) throw e; }
-  }
+  const go = br.filter(r => r.cue === 'go'), ng = br.filter(r => r.cue === 'nogo');
+  const on = go.filter(r => r.result === 'ontime').length, held = ng.filter(r => r.result === 'correct').length;
+  const med = median(go.filter(r => r.rt != null && r.result !== 'false').map(r => r.rt));
+  const cost = Number.isFinite(med) && today && today.rt != null ? Math.round(med) - today.rt : null;
+  $('spTitle').textContent = `Block ${b} of ${CFG.blocks}`;
+  $('spLines').innerHTML = `<div class="spBig"><span>Go on time</span><b>${pct(on, go.length)}</b></div>` +
+    `<div class="spBig"><span>No-Go held</span><b>${pct(held, ng.length)}</b></div>` +
+    `<div>${on} / ${go.length} Go · ${held} / ${ng.length} No-Go</div>` +
+    (cost != null ? `<div>Decision cost ${sgn(cost)} ms</div>` : '');
+  $('spCount').textContent = `Rest ${CFG.restSec}`;
+  $('splash').classList.add('on');
+  try {
+    await speak(`Block ${b}. Go on time ${pct(on, go.length)}. No-Go held ${pct(held, ng.length)}. Rest.`);
+    const t0 = performance.now();
+    for (;;) {
+      const left = CFG.restSec - (performance.now() - t0) / 1000;
+      if (left <= 0) break;
+      $('spCount').textContent = `Rest ${Math.ceil(left)}`;
+      if (Math.ceil(left) === 10 && !rest.said) { rest.said = true; speak('Take guard'); }
+      try { await tick(250); } catch (e) { if (e !== SKIP) throw e; }
+    }
+  } finally { $('splash').classList.remove('on'); }
   rest.said = false;
 }
 
@@ -673,7 +719,7 @@ function counters(reps) {
   $('cFalse').textContent = bl.filter(r => r.result === 'false' || r.result === 'early').length;
 }
 
-function finish(reps, baseline, d0, d1, blocksDone, startTs) {
+function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
   const blockReps = reps.filter(r => r.phase === 'block');
   db.reps.push(...reps);
   if (db.reps.length > 50000) db.reps.splice(0, db.reps.length - 50000);
@@ -684,7 +730,8 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs) {
   db.keys[k] = db.keys[k] || {};
   const T = TESTS[S.test];
   const prior = db.sessions.filter(p => p.v === 2 && p.pos === S.pos && p.test === S.test && p.goRatio === CFG.goRatio && !p.flagged);
-  const s = judge(summarize(reps, baseline), { baseMove: db.keys[k].baseMove ?? baseMove(k), prior });
+  const s = judge(summarize(reps, baseline), { baseMove: db.keys[k].baseMove ?? baseMove(k), prior, today });
+  s.todayRt = today ? today.rt : null; s.todayMove = today ? today.move : null;
   const rec = Object.assign({ startTs, ts: new Date().toISOString(), pos: S.pos, test: S.test, prepAction: T.prep ? S.prepAction : '', goRatio: CFG.goRatio, baseline, deadlineStart: d0, deadlineEnd: d1, blocks: blocksDone }, s);
   db.sessions.push(rec);
   if (!s.flagged) db.keys[k].deadline = d1;
@@ -699,9 +746,10 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs) {
     ['False starts', `${s.nogoFalse + s.goFalse + s.early} (No-Go ${s.nogoFalse}, early ${s.early}, guessed ${s.goFalse})`],
     ['Median Go time', s.medianGo != null ? `${s.medianGo} ms` : '–'],
     ['Baseline', `${baseline} ms`],
-    ['Decision cost', s.decision != null ? `${sgn(s.decision)} ms over baseline` : '–'],
+    ['Extensions today', s.todayRt != null ? `${s.todayRt} ms (${sgn(s.todayRt - baseline)} vs baseline)` : '–'],
+    ['Decision cost', s.decision != null ? `${sgn(s.decision)} ms over ${s.todayRt != null ? "today's extensions" : 'baseline'}` : '–'],
     ['Vs last 3 sessions', s.trend != null ? `${sgn(s.trend)} ms${s.trend > CFG.slowLimit ? ' (flagged)' : ''}` : `after ${CFG.refSessions} sessions`],
-    ['Arm movement', s.medianMove != null ? `${s.medianMove} ms` + (s.moveSlow != null ? ` (${sgn(s.moveSlow)} vs baseline${s.moveSlow > CFG.moveLimit ? ', flagged' : ''})` : '') : '–'],
+    ['Arm movement', s.medianMove != null ? `${s.medianMove} ms` + (s.moveSlow != null ? ` (${sgn(s.moveSlow)} vs ${s.todayMove != null ? 'extensions' : 'baseline'}${s.moveSlow > CFG.moveLimit ? ', flagged' : ''})` : '') : '–'],
     ['Deadline', `${d0} → ${d1} ms`],
   ];
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
@@ -750,7 +798,7 @@ function deleteSession(ts) {
   const k = `${s.pos}|${s.test}`;
   const latest = db.sessions.filter(x => `${x.pos}|${x.test}` === k).pop() === s;
   const t1 = Date.parse(s.ts), t0 = s.startTs ? Date.parse(s.startTs) : t1 - 40 * 60e3;
-  db.reps = db.reps.filter(r => !(`${r.pos}|${r.test}` === k && r.phase === 'block' && Date.parse(r.ts) >= t0 && Date.parse(r.ts) <= t1));
+  db.reps = db.reps.filter(r => !(`${r.pos}|${r.test}` === k && (r.phase === 'block' || r.phase === 'ext') && Date.parse(r.ts) >= t0 && Date.parse(r.ts) <= t1));
   db.sessions.splice(i, 1);
   // Undo its deadline gain if it was the last session on this test and its deadline was kept.
   if (latest && !s.flagged && db.keys[k] && db.keys[k].deadline === s.deadlineEnd) db.keys[k].deadline = s.deadlineStart;
@@ -803,4 +851,4 @@ $('baseTog').onclick = () => { S.forceBase = !S.forceBase; save(); renderSetup()
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // test hook (used by the headless check only)
-window.__gng = { CAL: () => CAL, A, CAM, S };
+window.__gng = { CAL: () => CAL, A, CAM, S, splash, rest };

@@ -17,6 +17,7 @@ export const CFG = {
   slowLimit: 40,                     // ms; session median Go time over the median of your last 3 sessions -> flagged
   moveLimit: 30,                     // ms; median arm movement time over the baseline's -> flagged
   refSessions: 3,                    // sessions in the slowing reference
+  warmReps: 8, warmSkip: 2,          // all-Go extension block at the start of every session; first 2 are warm-up
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
   hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
 };
@@ -207,16 +208,26 @@ export function summarize(reps, baseline) {
 // it is the price of choosing, and training should shrink it. Flags: Go time over your own recent
 // sessions on the same test and Go ratio, or arm movement slower than in the baseline.
 // prior: earlier unflagged sessions, oldest first, each with medianGo.
-export function judge(s, { baseMove = null, prior = [] } = {}) {
+export function judge(s, { baseMove = null, prior = [], today = null } = {}) {
+  if (today && today.rt != null && s.medianGo != null) s.decision = s.medianGo - today.rt;
+  if (today && today.move != null) baseMove = today.move;
   const ref = prior.slice(-CFG.refSessions).map(p => p.medianGo).filter(Number.isFinite);
   s.ref = ref.length >= CFG.refSessions ? Math.round(median(ref)) : null;
   s.trend = s.ref != null && s.medianGo != null ? s.medianGo - s.ref : null;
   s.moveSlow = baseMove != null && s.medianMove != null ? s.medianMove - baseMove : null;
   s.flagReason = s.trend != null && s.trend > CFG.slowLimit ? 'slower than your last sessions'
-    : s.moveSlow != null && s.moveSlow > CFG.moveLimit ? 'arm movement slower than baseline' : '';
+    : s.moveSlow != null && s.moveSlow > CFG.moveLimit ? `arm movement slower than ${today && today.move != null ? "today's extensions" : 'baseline'}` : '';
   s.flagged = !!s.flagReason;
   s.v = 2;
   return s;
+}
+
+// Today's all-Go reference from extension-block reps (warm-up reps dropped).
+export function todayRef(reps) {
+  const ok = reps.filter(r => r.result === 'ok' && r.rt != null).slice(CFG.warmSkip);
+  const rt = median(ok.map(r => r.rt));
+  const mv = ok.filter(r => r.armMs != null).map(r => r.rt - r.armMs);
+  return { rt: Number.isFinite(rt) ? Math.round(rt) : null, move: mv.length >= 3 ? Math.round(median(mv)) : null, n: ok.length };
 }
 
 export function toCsv(rows) {
