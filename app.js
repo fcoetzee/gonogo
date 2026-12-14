@@ -24,7 +24,8 @@ const EDIT = [
   ['baselineReps', 'Baseline reps', 6, 20, 2, v => String(v), 'All-Go reps when measuring a baseline'],
   ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
   ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
-  ['hitSens', 'Hit sensitivity', 1, 5, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Highest'][v - 1], 'Raise if set-up says hits too quiet. Takes effect at the next Recalibrate'],
+  ['hitSens', 'Hit sensitivity', 1, 6, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Higher', 'Max'][v - 1], 'Raise if hits are missed. Takes effect at the next Recalibrate'],
+  ['abortPct', 'Abort cues', 0, 0.5, 0.05, v => (v ? Math.round(v * 100) + '% of Go' : 'Off'), 'Go, then red ABORT a moment later: pull back, do not hit. The delay adapts'],
   ['slowLimit', 'Slowing limit', 20, 100, 10, v => '+' + v + ' ms', 'Go time over your last 3 sessions: session flagged, deadline gain discarded'],
 ];
 S.cfg = S.cfg || {};
@@ -120,9 +121,10 @@ function tone(freq, dur, at, vol = 0.7) {
   o.start(at); o.stop(at + dur + 0.02);
 }
 // Go high, No-Go low, prep a double click; all under 1 kHz so the hit band ignores them.
-function playCue(kind) {
-  const at = ac.currentTime + 0.04;
+function playCue(kind) { return playAt(kind, ac.currentTime + 0.04); }
+function playAt(kind, at) {
   if (kind === 'prep') { tone(660, 0.05, at); tone(660, 0.05, at + 0.09); }
+  else if (kind === 'abort') { tone(300, 0.05, at); tone(300, 0.05, at + 0.07); tone(300, 0.05, at + 0.14); }
   else tone(kind === 'go' ? 880 : 440, 0.15, at);
   return at;
 }
@@ -255,7 +257,16 @@ async function waitResume() {
   while (run.paused) {
     await sleep(100);
     if (run.abort) throw ABORT;
-    if (CAL.thr) {
+    if (run.recal) {
+      run.recal = false; run.paused = false;
+      $('overlay').classList.remove('on'); $('splash').classList.remove('on');
+      S.forceCal = true;
+      $('calCancel').textContent = 'End session';
+      await prepare();
+      show('run');
+      break;
+    }
+    if (CAL.thr && !run.inCfg) {
       const h = crossings(A.t, A.hp, CAL.thr, Math.max(m0 + 2.5, micNow() - 1.5), micNow());
       if (h.length >= 3) { run.paused = false; $('overlay').classList.remove('on'); }
     }
@@ -462,7 +473,7 @@ async function present(kind) {
   return new Promise(res => requestAnimationFrame(() => {
     runCls(kind);
     $('cueText').className = '';
-    $('cueText').textContent = kind === 'go' ? 'GO' : kind === 'nogo' ? 'NO' : 'PREP';
+    $('cueText').textContent = kind === 'go' ? 'GO' : kind === 'nogo' ? 'NO' : kind === 'abort' ? 'ABORT' : 'PREP';
     $('fb').textContent = '';
     requestAnimationFrame(ts => res(perfToCtx(ts)));
   }));
@@ -502,7 +513,22 @@ async function repInner({ phase, block, deadline }) {
   }
   const cueT = await present(cue);
   if (S.pos === 'side') ignore.push([cueT + CAL.L, cueT + CAL.L + 0.2]);
-  const winEnd = cueT + (cue === 'go' ? ((deadline || 1500) + 500) / 1000 : 1.2);
+  // Abort: some block Go cues are followed by a red ABORT after an adaptive delay.
+  let abortT = null;
+  if (cue === 'go' && phase === 'block' && CFG.abortPct > 0 && Math.random() < CFG.abortPct) {
+    const key = db.keys[keyOf()] = db.keys[keyOf()] || {};
+    rec.cue = 'abort';
+    rec.abortMs = key.abortMs || CFG.abortStart;
+    const at = cueT + rec.abortMs / 1000;
+    if (S.pos === 'side') {
+      playAt('abort', at); abortT = at;
+      ignore.push([at + CAL.L, at + CAL.L + 0.25]);
+    } else {
+      while (nowPres() < at - 0.012) await tick(2);
+      abortT = await present('abort');
+    }
+  }
+  const winEnd = cueT + (cue === 'go' && !abortT ? ((deadline || 1500) + 500) / 1000 : 1.2);
   await waitMic(winEnd + CAL.L + 0.05);
 
   if (T.prep) {
@@ -511,6 +537,16 @@ async function repInner({ phase, block, deadline }) {
     if (zoneOnset(ALL(), CAL.allThr, prepT, prepT + CFG.prepSeenSec) == null) return finishRep(rec, 'void', 'no prep seen');
   }
   const hits = crossings(A.t, A.hp, CAL.thr, cueT + CAL.L, winEnd + CAL.L, 0.12, ignore);
+  // Hit log: every sharp sound over a quarter of the threshold, from the start of the wait to the end of
+  // the window. ms from the cue (negative = before it) : loudness as a multiple of the threshold.
+  {
+    const lo = CAL.thr * 0.25, w0 = m0, w1 = winEnd + CAL.L;
+    rec.sens = CFG.hitSens;
+    rec.noiseX = +(CAL.noiseHp / CAL.thr).toFixed(2);
+    rec.peakX = +(peakIn(A.t, A.hp, cueT + CAL.L + 0.2, w1) / CAL.thr).toFixed(2);
+    rec.sounds = crossings(A.t, A.hp, lo, w0, w1, 0.12, ignore)
+      .map(e => `${Math.round((e - CAL.L - cueT) * 1000)}:${(peakIn(A.t, A.hp, e, e + 0.03) / CAL.thr).toFixed(2)}`).join(' ');
+  }
   const hitT = hits.length ? hits[0] - CAL.L : null;
 
   if (!T.prep) {
@@ -528,6 +564,19 @@ async function repInner({ phase, block, deadline }) {
     }
   }
 
+  if (abortT) {
+    const key = db.keys[keyOf()];
+    if (hitT != null) rec.rt = Math.round((hitT - cueT) * 1000);
+    let res, why = '';
+    if (hitT != null && hitT < abortT + 0.05) { res = 'beat'; why = 'hit before the abort'; }
+    else if (hitT != null) { res = 'false'; why = 'hit through abort'; }
+    else res = 'stopped';
+    // Harder when you stop (later abort), easier when you hit through or beat it.
+    const cap = Math.max(CFG.abortMin, (db.keys[keyOf()].baseline || 700) - 100);
+    key.abortMs = Math.min(cap, Math.max(CFG.abortMin, rec.abortMs + (res === 'stopped' ? CFG.abortStep : -CFG.abortStep)));
+    save();
+    return finishRep(rec, res, why);
+  }
   if (cue === 'go') {
     const r = scoreGo({ cueT, hitT, deadline });
     rec.rt = r.rt;
@@ -548,7 +597,9 @@ async function finishRep(rec, result, why) {
     case 'ontime': say = 'On time'; show = `On time · ${rec.rt} ms`; break;
     case 'late': say = rec.rt == null ? 'Missed' : `Late, ${over}`; show = rec.rt == null ? 'No hit' : `Late +${over} ms`; break;
     case 'miss': say = 'No hit'; show = 'No hit'; break;
-    case 'false': say = why === 'guessed' ? 'Guessed' : why === 'arm moved' ? 'Arm moved' : 'False start'; show = say; break;
+    case 'false': say = why === 'guessed' ? 'Guessed' : why === 'arm moved' ? 'Arm moved' : why === 'hit through abort' ? 'Hit through abort' : 'False start'; show = say; break;
+    case 'stopped': say = 'Stopped'; show = `Abort: stopped · ${rec.abortMs} ms`; break;
+    case 'beat': say = 'Too quick for the abort'; show = `Hit before the abort (${rec.abortMs} ms)`; break;
     case 'early': say = 'Early'; show = 'Early: hit before the cue'; break;
     case 'void': say = 'No prep'; show = 'No prep seen: rep void'; break;
     default: say = 'Good'; show = 'Held: good';
@@ -695,7 +746,8 @@ async function rest(b, br, today) {
   $('spLines').innerHTML = `<div class="spBig"><span>Go on time</span><b>${pct(on, go.length)}</b></div>` +
     `<div class="spBig"><span>No-Go held</span><b>${pct(held, ng.length)}</b></div>` +
     `<div>${on} / ${go.length} Go · ${held} / ${ng.length} No-Go</div>` +
-    (cost != null ? `<div>Decision cost ${sgn(cost)} ms</div>` : '');
+    (cost != null ? `<div>Decision cost ${sgn(cost)} ms</div>` : '') +
+    (br.some(r => r.cue === 'abort') ? `<div>Aborts stopped ${br.filter(r => r.cue === 'abort' && r.result === 'stopped').length} / ${br.filter(r => r.cue === 'abort' && r.result !== 'beat').length}</div>` : '');
   $('spCount').textContent = `Rest ${CFG.restSec}`;
   $('splash').classList.add('on');
   try {
@@ -755,6 +807,7 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
   if (T.lunge) rows.push(['Arm first', `${s.armFirst} / ${s.armFirstN}`]);
   if (T.prep) rows.push(['Void (no prep seen)', s.voids]);
+  if (s.abortN || s.abortBeat) rows.push(['Aborts stopped', `${s.abortOk} / ${s.abortN} (${pct(s.abortOk, s.abortN)}) · abort at ${db.keys[k].abortMs} ms`]);
   $('sumList').innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${b}</b></div>`).join('');
   $('sumNote').textContent = (s.flagged
     ? `Flagged: ${s.flagReason}. This session's deadline is discarded; next session starts from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
@@ -805,11 +858,17 @@ function deleteSession(ts) {
   save(); renderHistory();
 }
 
-function exportCsv() {
-  const blob = new Blob([toCsv(db.reps)], { type: 'text/csv' });
+async function exportCsv() {
+  const name = `gonogo-reps-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.csv`;
+  const text = toCsv(db.reps);
+  try {
+    const f = new File([text], name, { type: 'text/csv' });
+    if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: name }); return; }
+  } catch (e) { if (e && e.name === 'AbortError') return; }
+  const blob = new Blob([text], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `gonogo-reps-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
@@ -845,10 +904,27 @@ $('csvBtn').onclick = exportCsv;
 $('cfgBtn').onclick = () => { renderCfg(); show('settings'); };
 $('cfgList').addEventListener('click', e => { const b = e.target.closest('button[data-k]'); if (b) stepCfg(b.dataset.k, +b.dataset.d); });
 $('cfgReset').onclick = () => { for (const [k] of EDIT) CFG[k] = DEFAULTS[k]; S.cfg = {}; save(); renderCfg(); };
-$('cfgBack').onclick = () => { renderSetup(); show('setup'); };
+$('cfgBack').onclick = () => {
+  if (run.active && run.inCfg) {
+    run.inCfg = false;
+    show('run');
+    if (run.splashOn) $('splash').classList.add('on');
+    if (CFG.hitSens !== run.sensAtPause) $('ovText').textContent = 'Hit sensitivity changed: Recalibrate to apply it.';
+    $('overlay').classList.add('on');
+    return;
+  }
+  renderSetup(); show('setup');
+};
+$('ovCfg').onclick = () => {
+  run.inCfg = true; run.sensAtPause = CFG.hitSens;
+  run.splashOn = $('splash').classList.contains('on');
+  $('overlay').classList.remove('on'); $('splash').classList.remove('on');
+  renderCfg(); show('settings');
+};
+$('ovRecal').onclick = () => { run.recal = true; };
 $('calTog').onclick = () => { S.forceCal = !S.forceCal; save(); renderSetup(); };
 $('baseTog').onclick = () => { S.forceBase = !S.forceBase; save(); renderSetup(); };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // test hook (used by the headless check only)
-window.__gng = { CAL: () => CAL, A, CAM, S, splash, rest };
+window.__gng = { CAL: () => CAL, A, CAM, S, splash, rest, present, run: () => run };

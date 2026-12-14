@@ -17,6 +17,8 @@ export const CFG = {
   slowLimit: 40,                     // ms; session median Go time over the median of your last 3 sessions -> flagged
   moveLimit: 30,                     // ms; median arm movement time over the baseline's -> flagged
   refSessions: 3,                    // sessions in the slowing reference
+  abortPct: 0,                       // share of block Go cues that turn into ABORT a moment later (0 = off)
+  abortStart: 150, abortStep: 15, abortMin: 60,  // ms after Go; +step when you stop, -step when you hit through
   warmReps: 8, warmSkip: 2,          // all-Go extension block at the start of every session; first 2 are warm-up
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
   hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
@@ -76,8 +78,8 @@ export function nextDeadline(d, onTime, baseline) {
 
 // Hit threshold between the quietest target hit and the loudest lunge landing
 // (or a noise-based floor for arm-only tests). Values are high-band peak power.
-// Margin multiplier for a sensitivity setting: 3 = 1 (quietest hit >= 12x noise), 5 = 0.35 (>= 4x).
-export const hitMargin = s => [2, 1.4, 1, 0.6, 0.35][Math.min(5, Math.max(1, Math.round(s))) - 1];
+// Margin multiplier for a sensitivity setting: 3 = 1 (quietest hit >= 12x noise), 5 = 0.35 (>= 4x), 6 = 0.2 (>= 2.4x).
+export const hitMargin = s => [2, 1.4, 1, 0.6, 0.35, 0.2][Math.min(6, Math.max(1, Math.round(s))) - 1];
 
 export function hitThreshold(hitPeaks, landPeaks, noise, cueLeak = 0, m = 1) {
   if (hitPeaks.length < 3) return { ok: false, why: 'too few hits heard' };
@@ -194,6 +196,9 @@ export function summarize(reps, baseline) {
     nogoFalse: nogo.filter(r => r.result === 'false').length,
     early,
     voids: reps.filter(r => r.result === 'void').length,
+    abortN: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result !== 'beat').length,
+    abortOk: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result === 'stopped').length,
+    abortBeat: reps.filter(r => r.phase === 'block' && r.cue === 'abort' && r.result === 'beat').length,
     medianGo: Number.isFinite(med) ? Math.round(med) : null,
     medianStart: Math.round(median(go.map(r => r.armMs))) || null,
     medianMove: Math.round(median(go.filter(r => r.rt != null && r.armMs != null && r.result !== 'false').map(r => r.rt - r.armMs))) || null,
@@ -231,8 +236,8 @@ export function todayRef(reps) {
 }
 
 export function toCsv(rows) {
-  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms'];
-  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline'];
+  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms', 'sensitivity', 'noise_x_thr', 'peak_x_thr', 'sounds', 'abort_ms'];
+  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline', 'sens', 'noiseX', 'peakX', 'sounds', 'abortMs'];
   const esc = x => (x == null ? '' : /[",\n]/.test(String(x)) ? '"' + String(x).replace(/"/g, '""') + '"' : String(x));
   return [cols.join(',')].concat(rows.map(r => keys.map(k => esc(r[k])).join(','))).join('\n') + '\n';
 }

@@ -47,6 +47,8 @@ h1 { margin: 0; font-size: 26px; font-weight: 700; }
 #run { padding: 18px; gap: 10px; min-height: 100vh; transition: none; }
 #run.cue-go { background: var(--go); color: var(--bg); }
 #run.cue-nogo { background: #F2F4F7; color: var(--bg); }
+#run.cue-abort { background: #E5372B; color: #fff; }
+#run.cue-abort #cueText { font-size: 22vw; }
 #run.cue-prep { background: var(--prep); color: #fff; }
 #run .mu { color: inherit; opacity: .7; }
 #cueBox { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; }
@@ -186,7 +188,7 @@ th { color: var(--mu); font-weight: 600; }
   <div style="overflow-x:auto"><table id="histTable"></table></div>
   <div class="mu">Cost: Go time minus today's extension block, the price of choosing. Bring it down. Flagged (!): slower than your last 3 sessions, or arm movement slower than baseline; the deadline gain was discarded. ✕ deletes a session and its reps.</div>
   <div class="push">
-    <button class="big" id="csvBtn">Export all reps (CSV)</button>
+    <button class="big" id="csvBtn">Share all reps (CSV)</button>
     <button class="ghost" id="histBack">Back</button>
   </div>
 </section>
@@ -196,6 +198,8 @@ th { color: var(--mu); font-weight: 600; }
   <h1 id="ovTitle">Paused</h1>
   <div class="mu" id="ovText"></div>
   <button class="big" id="ovResume">Resume</button>
+  <button class="ghost" id="ovRecal">Recalibrate, then resume</button>
+  <button class="ghost" id="ovCfg">Settings</button>
   <button class="ghost" id="ovEnd">End session</button>
 </div>
 
