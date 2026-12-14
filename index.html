@@ -64,6 +64,7 @@ td, th { padding: 7px 4px; border-bottom: 1px solid var(--ln); text-align: right
 td:first-child, th:first-child { text-align: left; }
 th { color: var(--mu); font-weight: 600; }
 .flag { color: var(--go); }
+.del { background: none; border: none; color: var(--mu); font-size: 16px; min-width: 36px; min-height: 36px; padding: 0; }
 #overlay { position: fixed; inset: 0; background: rgba(14,17,22,.94); display: none; flex-direction: column; justify-content: center; gap: 14px; padding: 30px; z-index: 5; }
 #overlay.on { display: flex; }
 .err { color: #FF7A7A; }
@@ -176,7 +177,7 @@ th { color: var(--mu); font-weight: 600; }
     <button data-v="side">Side</button>
   </div>
   <div style="overflow-x:auto"><table id="histTable"></table></div>
-  <div class="mu">Flagged (!) sessions slowed past the slowing limit: their deadline gain was discarded.</div>
+  <div class="mu">Cost: Go time minus your all-Go baseline, the price of choosing. Bring it down. Flagged (!): slower than your last 3 sessions, or arm movement slower than baseline; the deadline gain was discarded. ✕ deletes a session and its reps.</div>
   <div class="push">
     <button class="big" id="csvBtn">Export all reps (CSV)</button>
     <button class="ghost" id="histBack">Back</button>

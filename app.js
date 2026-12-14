@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, hitMargin, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, judge, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -25,9 +25,10 @@ const EDIT = [
   ['fpMin', 'Shortest wait', 1, 4, 0.5, v => v + ' s', 'Before a cue'],
   ['fpMax', 'Longest wait', 3, 8, 0.5, v => v + ' s', 'Before a cue'],
   ['hitSens', 'Hit sensitivity', 1, 5, 1, v => ['Low', 'Lower', 'Normal', 'High', 'Highest'][v - 1], 'Raise if set-up says hits too quiet. Takes effect at the next Recalibrate'],
-  ['slowLimit', 'Slowing limit', 30, 120, 10, v => '+' + v + ' ms', 'Over baseline: session flagged, deadline gain discarded'],
+  ['slowLimit', 'Slowing limit', 20, 100, 10, v => '+' + v + ' ms', 'Go time over your last 3 sessions: session flagged, deadline gain discarded'],
 ];
 S.cfg = S.cfg || {};
+if (!S.cfgV2) { delete S.cfg.slowLimit; S.cfgV2 = true; }
 for (const [k] of EDIT) if (Number.isFinite(S.cfg[k])) CFG[k] = S.cfg[k];
 const save = () => localStorage.setItem(LS, JSON.stringify(db));
 const keyOf = () => `${S.pos}|${S.test}`;
@@ -78,7 +79,7 @@ function renderSetup() {
   $('dlNow').textContent = k && k.deadline ? `${k.deadline} ms (last saved)` : 'set by baseline';
   const last = db.sessions.filter(s => s.pos === S.pos && s.test === S.test).pop();
   $('lastLine').textContent = last
-    ? `Last: ${new Date(last.ts).toLocaleDateString()} · Go ${pct(last.onTime, last.goN)} · No-Go ${pct(last.nogoOk, last.nogoN)} · slowing ${sgn(last.slowing)} ms`
+    ? `Last: ${new Date(last.ts).toLocaleDateString()} · Go ${pct(last.onTime, last.goN)} · No-Go ${pct(last.nogoOk, last.nogoN)} · decision cost ${sgn(last.decision ?? last.slowing)} ms${last.v === 2 && last.flagged ? " (flagged)" : ""}`
     : 'No sessions yet for this position and test.';
 }
 const pct = (a, b) => (b ? Math.round(100 * a / b) + '%' : '–');
@@ -570,6 +571,7 @@ let wake = null;
 async function session() {
   run = { abort: false, paused: false, active: true };
   const reps = [];
+  const startTs = new Date().toISOString();
   let baseline = null, d0 = null, deadline = null, blocksDone = 0;
   try { wake = await navigator.wakeLock.request('screen'); } catch { wake = null; }
   try {
@@ -604,6 +606,8 @@ async function session() {
       baseline = Math.round(median(bl));
       db.keys[k] = db.keys[k] || {};
       db.keys[k].baseline = baseline;
+      const mv = reps.filter(r => r.phase === 'baseline' && r.result === 'ok' && r.armMs != null).map(r => r.rt - r.armMs);
+      db.keys[k].baseMove = mv.length >= 3 ? Math.round(median(mv)) : null;
       db.keys[k].baselineTs = new Date().toISOString();
       S.forceBase = false;
       save();
@@ -644,7 +648,7 @@ async function session() {
   run.active = false;
   $('overlay').classList.remove('on');
   try { wake && wake.release(); } catch {}
-  finish(reps, baseline, d0, deadline, blocksDone);
+  finish(reps, baseline, d0, deadline, blocksDone, startTs);
 }
 
 async function rest(b) {
@@ -669,19 +673,20 @@ function counters(reps) {
   $('cFalse').textContent = bl.filter(r => r.result === 'false' || r.result === 'early').length;
 }
 
-function finish(reps, baseline, d0, d1, blocksDone) {
+function finish(reps, baseline, d0, d1, blocksDone, startTs) {
   const blockReps = reps.filter(r => r.phase === 'block');
   db.reps.push(...reps);
   if (db.reps.length > 50000) db.reps.splice(0, db.reps.length - 50000);
   if (!baseline || blockReps.length < 10) {
     save(); stopMedia(); renderSetup(); show('setup'); return;
   }
-  const s = summarize(reps, baseline);
-  const T = TESTS[S.test];
-  const rec = Object.assign({ ts: new Date().toISOString(), pos: S.pos, test: S.test, prepAction: T.prep ? S.prepAction : '', baseline, deadlineStart: d0, deadlineEnd: d1, blocks: blocksDone }, s);
-  db.sessions.push(rec);
   const k = keyOf();
   db.keys[k] = db.keys[k] || {};
+  const T = TESTS[S.test];
+  const prior = db.sessions.filter(p => p.v === 2 && p.pos === S.pos && p.test === S.test && p.goRatio === CFG.goRatio && !p.flagged);
+  const s = judge(summarize(reps, baseline), { baseMove: db.keys[k].baseMove ?? baseMove(k), prior });
+  const rec = Object.assign({ startTs, ts: new Date().toISOString(), pos: S.pos, test: S.test, prepAction: T.prep ? S.prepAction : '', goRatio: CFG.goRatio, baseline, deadlineStart: d0, deadlineEnd: d1, blocks: blocksDone }, s);
+  db.sessions.push(rec);
   if (!s.flagged) db.keys[k].deadline = d1;
   save();
   stopMedia();
@@ -694,18 +699,21 @@ function finish(reps, baseline, d0, d1, blocksDone) {
     ['False starts', `${s.nogoFalse + s.goFalse + s.early} (No-Go ${s.nogoFalse}, early ${s.early}, guessed ${s.goFalse})`],
     ['Median Go time', s.medianGo != null ? `${s.medianGo} ms` : '–'],
     ['Baseline', `${baseline} ms`],
-    ['Slowing', s.slowing != null ? `${sgn(s.slowing)} ms${s.flagged ? ` (over +${CFG.slowLimit}: flagged)` : ''}` : '–'],
+    ['Decision cost', s.decision != null ? `${sgn(s.decision)} ms over baseline` : '–'],
+    ['Vs last 3 sessions', s.trend != null ? `${sgn(s.trend)} ms${s.trend > CFG.slowLimit ? ' (flagged)' : ''}` : `after ${CFG.refSessions} sessions`],
+    ['Arm movement', s.medianMove != null ? `${s.medianMove} ms` + (s.moveSlow != null ? ` (${sgn(s.moveSlow)} vs baseline${s.moveSlow > CFG.moveLimit ? ', flagged' : ''})` : '') : '–'],
     ['Deadline', `${d0} → ${d1} ms`],
   ];
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
   if (T.lunge) rows.push(['Arm first', `${s.armFirst} / ${s.armFirstN}`]);
   if (T.prep) rows.push(['Void (no prep seen)', s.voids]);
   $('sumList').innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${b}</b></div>`).join('');
-  $('sumNote').textContent = s.flagged
-    ? `You slowed ${s.slowing} ms over your baseline, so this session's deadline is discarded. Next session starts again from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
-    : `Deadline saved: next session for this test starts at ${d1} ms.`;
+  $('sumNote').textContent = (s.flagged
+    ? `Flagged: ${s.flagReason}. This session's deadline is discarded; next session starts from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
+    : `Deadline saved: next session for this test starts at ${d1} ms.`) +
+    ' Decision cost is the time it takes to choose Go or No-Go; bring it down while No-Go stays held.';
   show('summary');
-  if (S.pos === 'side') speak(`Done. Go on time ${pct(s.onTime, s.goN)}. No-Go held ${pct(s.nogoOk, s.nogoN)}. Slowing ${s.slowing} milliseconds.`);
+  if (S.pos === 'side') speak(`Done. Go on time ${pct(s.onTime, s.goN)}. No-Go held ${pct(s.nogoOk, s.nogoN)}. Decision cost ${s.decision} milliseconds.${s.flagged ? ' Flagged, ' + s.flagReason + '.' : ''}`);
 }
 
 // ---------- history ----------
@@ -714,9 +722,39 @@ function renderHistory() {
   const rows = db.sessions.filter(s => s.pos === pos).slice().reverse();
   $('histKey').textContent = `${rows.length} sessions`;
   const short = { arm: 'Arm', dis: 'Diseng', prep_arm: 'Prep+arm', lunge: 'Lunge', prep_lunge: 'Prep+lunge' };
-  $('histTable').innerHTML = '<tr><th>Date</th><th>Test</th><th>Limit</th><th>Go</th><th>No-Go</th><th>Slow</th></tr>' +
-    rows.map(s => `<tr><td>${new Date(s.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</td><td>${short[s.test] || s.test}</td><td>${s.deadlineEnd}</td><td>${pct(s.onTime, s.goN)}</td><td>${pct(s.nogoOk, s.nogoN)}</td><td class="${s.flagged ? 'flag' : ''}">${sgn(s.slowing)}${s.flagged ? ' !' : ''}</td></tr>`).join('');
+  $('histTable').innerHTML = '<tr><th>Date</th><th>Test</th><th>Limit</th><th>Go</th><th>No-Go</th><th>Cost</th><th></th></tr>' +
+    rows.map(s => {
+      const fl = s.v === 2 && s.flagged;
+      return `<tr><td>${new Date(s.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</td><td>${short[s.test] || s.test}</td><td>${s.deadlineEnd}</td><td>${pct(s.onTime, s.goN)}</td><td>${pct(s.nogoOk, s.nogoN)}</td><td class="${fl ? 'flag' : ''}">${sgn(s.decision ?? s.slowing)}${fl ? ' !' : ''}</td><td><button class="del" data-ts="${s.ts}" aria-label="Delete session">✕</button></td></tr>`;
+    }).join('');
+  document.querySelectorAll('#histTable .del').forEach(b => b.onclick = () => deleteSession(b.dataset.ts));
   document.querySelectorAll('.seg[data-key=histPos] button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === pos)));
+}
+
+// Baseline arm movement time for a saved baseline that predates baseMove: from its stored reps.
+function baseMove(k) {
+  const key = db.keys[k];
+  if (!key || !key.baselineTs) return null;
+  const t1 = Date.parse(key.baselineTs), t0 = t1 - 15 * 60e3;
+  const mv = db.reps.filter(r => r.phase === 'baseline' && `${r.pos}|${r.test}` === k && r.result === 'ok' && r.armMs != null && r.rt != null)
+    .filter(r => { const t = Date.parse(r.ts); return t >= t0 && t <= t1; }).map(r => r.rt - r.armMs);
+  return mv.length >= 3 ? Math.round(median(mv)) : null;
+}
+
+function deleteSession(ts) {
+  const i = db.sessions.findIndex(s => s.ts === ts);
+  if (i < 0) return;
+  const s = db.sessions[i];
+  const when = new Date(s.ts).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  if (!confirm(`Delete the ${TESTS[s.test] ? TESTS[s.test].label : s.test} session of ${when}? Its reps go too.`)) return;
+  const k = `${s.pos}|${s.test}`;
+  const latest = db.sessions.filter(x => `${x.pos}|${x.test}` === k).pop() === s;
+  const t1 = Date.parse(s.ts), t0 = s.startTs ? Date.parse(s.startTs) : t1 - 40 * 60e3;
+  db.reps = db.reps.filter(r => !(`${r.pos}|${r.test}` === k && r.phase === 'block' && Date.parse(r.ts) >= t0 && Date.parse(r.ts) <= t1));
+  db.sessions.splice(i, 1);
+  // Undo its deadline gain if it was the last session on this test and its deadline was kept.
+  if (latest && !s.flagged && db.keys[k] && db.keys[k].deadline === s.deadlineEnd) db.keys[k].deadline = s.deadlineStart;
+  save(); renderHistory();
 }
 
 function exportCsv() {

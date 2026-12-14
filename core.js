@@ -14,7 +14,9 @@ export const CFG = {
   capOver: 100,                      // deadline never looser than baseline + 100 ms
   startFactor: 1.15,                 // first-ever deadline = baseline x 1.15
   floorFactor: 0.7,                  // and never tighter than baseline x 0.7
-  slowLimit: 60,                     // ms; session median Go time over baseline -> flagged
+  slowLimit: 40,                     // ms; session median Go time over the median of your last 3 sessions -> flagged
+  moveLimit: 30,                     // ms; median arm movement time over the baseline's -> flagged
+  refSessions: 3,                    // sessions in the slowing reference
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
   hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
 };
@@ -193,11 +195,27 @@ export function summarize(reps, baseline) {
     voids: reps.filter(r => r.result === 'void').length,
     medianGo: Number.isFinite(med) ? Math.round(med) : null,
     medianStart: Math.round(median(go.map(r => r.armMs))) || null,
+    medianMove: Math.round(median(go.filter(r => r.rt != null && r.armMs != null && r.result !== 'false').map(r => r.rt - r.armMs))) || null,
     armFirst: lunge.filter(r => r.armMs < r.footMs).length,
     armFirstN: lunge.length,
   };
-  s.slowing = s.medianGo != null && baseline ? s.medianGo - baseline : null;
-  s.flagged = s.slowing != null && s.slowing > CFG.slowLimit;
+  s.decision = s.medianGo != null && baseline ? s.medianGo - baseline : null;
+  return s;
+}
+
+// Slowing verdict. Decision cost (Go/No-Go median minus all-Go baseline) is reported, never flagged:
+// it is the price of choosing, and training should shrink it. Flags: Go time over your own recent
+// sessions on the same test and Go ratio, or arm movement slower than in the baseline.
+// prior: earlier unflagged sessions, oldest first, each with medianGo.
+export function judge(s, { baseMove = null, prior = [] } = {}) {
+  const ref = prior.slice(-CFG.refSessions).map(p => p.medianGo).filter(Number.isFinite);
+  s.ref = ref.length >= CFG.refSessions ? Math.round(median(ref)) : null;
+  s.trend = s.ref != null && s.medianGo != null ? s.medianGo - s.ref : null;
+  s.moveSlow = baseMove != null && s.medianMove != null ? s.medianMove - baseMove : null;
+  s.flagReason = s.trend != null && s.trend > CFG.slowLimit ? 'slower than your last sessions'
+    : s.moveSlow != null && s.moveSlow > CFG.moveLimit ? 'arm movement slower than baseline' : '';
+  s.flagged = !!s.flagReason;
+  s.v = 2;
   return s;
 }
 
