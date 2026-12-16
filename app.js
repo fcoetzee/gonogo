@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, hitMargin, judge, todayRef, nogoGateOk, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, judge, todayRef, nogoGateOk, outcomeCounts, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -8,7 +8,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- storage ----------
 const LS = 'gng.v1';
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v12';
 let micNode = null;
 const setHitBand = () => { if (micNode) micNode.port.postMessage({ f0: CFG.hitHz }); };
 let db;
@@ -115,7 +115,8 @@ async function startAudio() {
   setHitBand();
   node.port.onmessage = e => {
     const b = e.data;
-    for (let i = 0; i < b.length; i += 3) { A.t.push(b[i]); A.hp.push(b[i + 1]); A.full.push(b[i + 2]); }
+    const muteHp = speechMuted();
+    for (let i = 0; i < b.length; i += 3) { A.t.push(b[i]); A.hp.push(muteHp ? 0 : b[i + 1]); A.full.push(b[i + 2]); }
     if (A.t.length > 40000) { const k = A.t.length - 30000; A.t.splice(0, k); A.hp.splice(0, k); A.full.splice(0, k); }
   };
   const mute = ac.createGain(); mute.gain.value = 0;
@@ -232,6 +233,10 @@ function drawZones() {
 }
 
 // ---------- speech ----------
+// The app's own voice must not count as a hit: the hit band is muted while it speaks and for 0.5 s after
+// (plus the speaker-to-mic round trip).
+const SPK = { active: 0, until: 0 };
+const speechMuted = () => SPK.active > 0 || performance.now() < SPK.until;
 function speak(text) {
   return new Promise(res => {
     if (!('speechSynthesis' in window)) return res();
@@ -239,7 +244,14 @@ function speak(text) {
     const u = new SpeechSynthesisUtterance(text);
     u.rate = 1.1;
     let done = false;
-    const fin = () => { if (!done) { done = true; setTimeout(res, 250); } };
+    SPK.active++;
+    const fin = () => {
+      if (done) return;
+      done = true;
+      SPK.active = Math.max(0, SPK.active - 1);
+      SPK.until = Math.max(SPK.until, performance.now() + 500 + ((CAL && CAL.L) || 0.1) * 1000);
+      setTimeout(res, 250);
+    };
     u.onend = fin; u.onerror = fin;
     speechSynthesis.speak(u);
     setTimeout(fin, 1200 + text.length * 80);
@@ -565,6 +577,9 @@ async function repInner({ phase, block, deadline }) {
   const hitT = hits.length ? hits[0] - CAL.L : null;
 
   if (!T.prep) {
+    // Recorded only, not scored yet: arm movement in the second before the cue, and starts under 150 ms.
+    const pre = zoneOnset(CAL.arm, CAL.armThr, cueT - 1.0, cueT);
+    if (pre != null) rec.armPreMs = Math.round((pre - cueT) * 1000);
     const sA = series(CAL.arm, cueT - 0.12, cueT);
     if (!anyOver(sA.t, sA.v, CAL.armThr, cueT - 0.1, cueT)) {
       const a = zoneOnset(CAL.arm, CAL.armThr, cueT, winEnd);
@@ -579,6 +594,7 @@ async function repInner({ phase, block, deadline }) {
     }
   }
 
+  rec.anticip = rec.armPreMs != null || (rec.armMs != null && rec.armMs < 150) ? 1 : 0;
   if (abortT) {
     const key = db.keys[keyOf()];
     if (hitT != null) rec.rt = Math.round((hitT - cueT) * 1000);
@@ -767,7 +783,7 @@ async function rest(b, br, today) {
   $('spTitle').textContent = `Block ${b} of ${CFG.blocks}`;
   $('spLines').innerHTML = `<div class="spBig"><span>Go on time</span><b>${pct(on, go.length)}</b></div>` +
     `<div class="spBig"><span>No-Go held</span><b>${pct(held, ng.length)}</b></div>` +
-    `<div>${on} / ${go.length} Go · ${held} / ${ng.length} No-Go</div>` +
+    (() => { const c = outcomeCounts(br); return `<div>Go: ${c.go_ontime} on time · ${c.go_late} late · ${c.go_miss} missed</div><div>No-Go: ${c.ng_held} held · ${c.ng_twitch} twitch · ${c.ng_hit} hit</div>`; })() +
     (cost != null ? `<div>Decision cost ${sgn(cost)} ms</div>` : '') +
     (br.some(r => r.cue === 'abort') ? `<div>Aborts stopped ${br.filter(r => r.cue === 'abort' && r.result === 'stopped').length} / ${br.filter(r => r.cue === 'abort' && r.result !== 'beat').length}</div>` : '');
   $('spCount').textContent = `Rest ${CFG.restSec}`;
@@ -814,10 +830,7 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
 
   $('sumHead').textContent = `${S.pos === 'front' ? 'Front' : 'Side'} · ${T.label}${T.prep ? ' · ' + S.prepAction : ''} · ${blocksDone} of ${CFG.blocks} blocks`;
   const rows = [
-    ['Go on time', `${s.onTime} / ${s.goN} (${pct(s.onTime, s.goN)})`],
-    ['Late', s.late],
-    ['No-Go held', `${s.nogoOk} / ${s.nogoN} (${pct(s.nogoOk, s.nogoN)})`],
-    ['False starts', `${s.nogoFalse + s.goFalse + s.early} (No-Go ${s.nogoFalse}, early ${s.early}, guessed ${s.goFalse})`],
+    ...ocRows(s.oc),
     ['Median Go time', s.medianGo != null ? `${s.medianGo} ms` : '–'],
     ['Baseline', `${baseline} ms`],
     ['Extensions today', s.todayRt != null ? `${s.todayRt} ms (${sgn(s.todayRt - baseline)} vs baseline)` : '–'],
@@ -829,8 +842,7 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
   if (s.medianStart) rows.push(['Median arm start', `${s.medianStart} ms`]);
   if (T.lunge) rows.push(['Arm first', `${s.armFirst} / ${s.armFirstN}`]);
   if (T.prep) rows.push(['Void (no prep seen)', s.voids]);
-  rows.push(['Hits not heard (void)', s.unheard]);
-  if (s.abortN || s.abortBeat) rows.push(['Aborts stopped', `${s.abortOk} / ${s.abortN} (${pct(s.abortOk, s.abortN)}) · abort at ${db.keys[k].abortMs} ms`]);
+  if (s.abortN || s.abortBeat) rows.push(['Abort delay reached', `${db.keys[k].abortMs} ms`]);
   $('sumList').innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${b}</b></div>`).join('');
   $('sumNote').textContent = (s.flagged
     ? `Flagged: ${s.flagReason}. This session's deadline is discarded; next session starts from ${db.keys[k].deadline ? db.keys[k].deadline + ' ms' : 'the baseline'}.`
@@ -840,16 +852,42 @@ function finish(reps, baseline, d0, d1, blocksDone, startTs, today) {
   if (S.pos === 'side') speak(`Done. Go on time ${pct(s.onTime, s.goN)}. No-Go held ${pct(s.nogoOk, s.nogoN)}. Decision cost ${s.decision} milliseconds.${s.flagged ? ' Flagged, ' + s.flagReason + '.' : ''}`);
 }
 
+// Outcome breakdown as summary rows: count and share of its cue.
+function ocRows(c) {
+  const line = (k, n) => [k, `${c[n]} (${pct(c[n], n.startsWith('go') ? c.goN : n.startsWith('ng') ? c.ngN : c.abN)})`];
+  const rows = [
+    [`<b>Go cues: ${c.goN}</b>`, ''],
+    line('· On time', 'go_ontime'), line('· Late', 'go_late'), line('· Missed (no move)', 'go_miss'),
+  ];
+  if (c.go_guess) rows.push(line('· Guessed (<100 ms)', 'go_guess'));
+  rows.push([`<b>No-Go cues: ${c.ngN}</b>`, ''], line('· Held', 'ng_held'), line('· Twitch (arm moved)', 'ng_twitch'), line('· Hit', 'ng_hit'));
+  if (c.abN || c.ab_beat) rows.push([`<b>Abort cues: ${c.abN}</b>`, ''], line('· Stopped', 'ab_stopped'), line('· Hit through', 'ab_through'), ['· Too quick for abort', c.ab_beat]);
+  rows.push(['Early (before cue)', c.early], ['Not heard (void)', c.go_unheard]);
+  return rows;
+}
+const OC_COL = { go_ontime: '#00b894', go_late: '#f47230', go_miss: '#9887ef', ng_held: '#00b894', ng_twitch: '#f2a600', ng_hit: '#ec4647' };
+function ocBar(c, keys, total) {
+  if (!total) return '<span class="mu">–</span>';
+  return `<div class="ocbar">${keys.map(k => c[k] ? `<i style="width:${100 * c[k] / total}%;background:${OC_COL[k]}"></i>` : '').join('')}</div>` +
+    `<span class="ocpct">${pct(c[keys[0]], total)}</span>`;
+}
+function repsOf(s) {
+  const k = `${s.pos}|${s.test}`, t1 = Date.parse(s.ts), t0 = s.startTs ? Date.parse(s.startTs) : t1 - 40 * 60e3;
+  return db.reps.filter(r => `${r.pos}|${r.test}` === k && r.phase === 'block' && Date.parse(r.ts) >= t0 && Date.parse(r.ts) <= t1);
+}
+
 // ---------- history ----------
 function renderHistory() {
   const pos = S.histPos;
   const rows = db.sessions.filter(s => s.pos === pos).slice().reverse();
   $('histKey').textContent = `${rows.length} sessions`;
   const short = { arm: 'Arm', dis: 'Diseng', prep_arm: 'Prep+arm', lunge: 'Lunge', prep_lunge: 'Prep+lunge' };
-  $('histTable').innerHTML = '<tr><th>Date</th><th>Test</th><th>Limit</th><th>Go</th><th>No-Go</th><th>Cost</th><th></th></tr>' +
+  $('histTable').innerHTML = '<tr><th>Date</th><th>Test</th><th>Go: on time</th><th>No-Go: held</th><th>Cost</th><th></th></tr>' +
     rows.map(s => {
       const fl = s.v === 2 && s.flagged;
-      return `<tr><td>${new Date(s.ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</td><td>${short[s.test] || s.test}</td><td>${s.deadlineEnd}</td><td>${pct(s.onTime, s.goN)}</td><td>${pct(s.nogoOk, s.nogoN)}</td><td class="${fl ? 'flag' : ''}">${sgn(s.decision ?? s.slowing)}${fl ? ' !' : ''}</td><td><button class="del" data-ts="${s.ts}" aria-label="Delete session">✕</button></td></tr>`;
+      const c = s.oc || outcomeCounts(repsOf(s));
+      const when = new Date(s.ts).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+      return `<tr><td>${when}</td><td>${short[s.test] || s.test}</td><td>${ocBar(c, ['go_ontime', 'go_late', 'go_miss'], c.goN)}</td><td>${ocBar(c, ['ng_held', 'ng_twitch', 'ng_hit'], c.ngN)}</td><td class="${fl ? 'flag' : ''}">${sgn(s.decision ?? s.slowing)}${fl ? ' !' : ''}</td><td><button class="del" data-ts="${s.ts}" aria-label="Delete session">✕</button></td></tr>`;
     }).join('');
   document.querySelectorAll('#histTable .del').forEach(b => b.onclick = () => deleteSession(b.dataset.ts));
   document.querySelectorAll('.seg[data-key=histPos] button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === pos)));

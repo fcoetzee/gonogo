@@ -181,6 +181,31 @@ export function scoreGo({ cueT, hitT, deadline }) {
   return rt <= deadline ? { result: 'ontime', rt, onTime: true } : { result: 'late', rt, onTime: false };
 }
 
+// Every block rep falls in exactly one outcome (cue | response).
+export const OUTCOMES = {
+  go_ontime: 'Go on time', go_late: 'Go late', go_miss: 'Missed (no move)', go_unheard: 'Not heard (void)', go_guess: 'Guessed (<100 ms)',
+  ng_held: 'Held', ng_twitch: 'Twitch', ng_hit: 'Hit on No-Go',
+  ab_stopped: 'Abort stopped', ab_through: 'Hit through abort', ab_beat: 'Too quick for abort',
+  early: 'Early (before cue)',
+};
+export function outcome(r) {
+  if (r.result === 'early') return 'early';
+  if (r.cue === 'abort') return r.result === 'stopped' ? 'ab_stopped' : r.result === 'beat' ? 'ab_beat' : 'ab_through';
+  if (r.cue === 'nogo') return r.result === 'correct' ? 'ng_held' : r.why === 'arm moved' ? 'ng_twitch' : 'ng_hit';
+  if (r.result === 'ontime' || r.result === 'ok') return 'go_ontime';
+  if (r.why === 'hit not heard') return 'go_unheard';
+  if (r.result === 'false') return 'go_guess';
+  return r.rt != null ? 'go_late' : 'go_miss';
+}
+export function outcomeCounts(reps) {
+  const c = Object.fromEntries(Object.keys(OUTCOMES).map(k => [k, 0]));
+  for (const r of reps) if (r.phase === 'block') c[outcome(r)]++;
+  c.goN = c.go_ontime + c.go_late + c.go_miss + c.go_guess;   // unheard are void: left out
+  c.ngN = c.ng_held + c.ng_twitch + c.ng_hit;
+  c.abN = c.ab_stopped + c.ab_through;
+  return c;
+}
+
 export function summarize(reps, baseline) {
   const go = reps.filter(r => r.cue === 'go' && r.phase === 'block' && r.result !== 'void');
   const nogo = reps.filter(r => r.cue === 'nogo' && r.phase === 'block');
@@ -209,6 +234,7 @@ export function summarize(reps, baseline) {
     armFirstN: lunge.length,
   };
   s.decision = s.medianGo != null && baseline ? s.medianGo - baseline : null;
+  s.oc = outcomeCounts(reps);
   return s;
 }
 
@@ -246,8 +272,8 @@ export function nogoGateOk(reps) {
 }
 
 export function toCsv(rows) {
-  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms', 'sensitivity', 'noise_x_thr', 'peak_x_thr', 'sounds', 'abort_ms', 'hit_hz'];
-  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline', 'sens', 'noiseX', 'peakX', 'sounds', 'abortMs', 'hitHz'];
+  const cols = ['time', 'position', 'test', 'prep', 'phase', 'block', 'cue', 'result', 'why', 'rt_ms', 'arm_ms', 'foot_ms', 'deadline_ms', 'sensitivity', 'noise_x_thr', 'peak_x_thr', 'sounds', 'abort_ms', 'hit_hz', 'arm_pre_ms', 'anticipated'];
+  const keys = ['ts', 'pos', 'test', 'prepAction', 'phase', 'block', 'cue', 'result', 'why', 'rt', 'armMs', 'footMs', 'deadline', 'sens', 'noiseX', 'peakX', 'sounds', 'abortMs', 'hitHz', 'armPreMs', 'anticip'];
   const esc = x => (x == null ? '' : /[",\n]/.test(String(x)) ? '"' + String(x).replace(/"/g, '""') + '"' : String(x));
   return [cols.join(',')].concat(rows.map(r => keys.map(k => esc(r[k])).join(','))).join('\n') + '\n';
 }
