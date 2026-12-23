@@ -21,6 +21,7 @@ export const CFG = {
   abortStart: 150, abortStep: 15, abortMin: 60,  // ms after Go; +step when you stop, -step when you hit through
   gateNogo: 8, gateMin: 4, gateHeld: 0.7,   // deadline tightens only if >= 70% of the last 8 No-Go were held
   warmReps: 8, warmSkip: 2,          // all-Go extension block at the start of every session; first 2 are warm-up
+  deckSize: 20, nogoRun: 2,          // cues are dealt from a shuffled deck of 20 with the exact Go share; at most 2 No-Go in a row
   anticipateMs: 100,                 // a hit sooner than this after the cue was guessed
   hitHz: 2500,                       // hit band starts here (high-pass cutoff)
   hitSens: 3,                        // 1 (strict) .. 5 (most sensitive): scales the hit-vs-noise margins
@@ -41,6 +42,27 @@ export function foreperiod(rand = Math.random) {
     const t = CFG.fpMin - CFG.fpMean * Math.log(1 - rand());
     if (t <= CFG.fpMax) return t;
   }
+}
+
+// Block cues come from a shuffled deck, not independent coin flips: every 20 cues hold exactly
+// round(20 x No-Go share) No-Go, so a block can never run short of them. A new deck is dealt each block.
+// putBack returns a cue that was never shown (hit before the cue) to a random place in the deck.
+export function cueDeck(goRatio, rand = Math.random, size = CFG.deckSize, maxRun = CFG.nogoRun) {
+  const nNogo = Math.round(size * (1 - goRatio));
+  let deck = [], tail = 0;   // tail: No-Go dealt in a row so far, so a run cannot continue across decks
+  const runOk = d => { let run = tail; for (const c of d) { run = c === 'nogo' ? run + 1 : 0; if (run > maxRun) return false; } return true; };
+  const fill = () => {
+    for (let tries = 0; ; tries++) {
+      const d = Array.from({ length: size }, (_, i) => i < nNogo ? 'nogo' : 'go');
+      for (let i = d.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; }
+      if (runOk(d) || tries >= 200) { deck = d; return; }
+    }
+  };
+  return {
+    next() { if (!deck.length) fill(); const c = deck.shift(); tail = c === 'nogo' ? tail + 1 : 0; return c; },
+    putBack(c) { deck.splice(Math.floor(rand() * (deck.length + 1)), 0, c); },
+    get left() { return deck.length; },
+  };
 }
 
 export function uniform(a, b, rand = Math.random) { return a + (b - a) * rand(); }

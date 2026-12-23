@@ -1,6 +1,6 @@
 import {
   CFG, TESTS, PREPS, foreperiod, uniform, median, quantile, meanSd, initialDeadline, nextDeadline,
-  hitThreshold, hitMargin, judge, todayRef, nogoGateOk, outcomeCounts, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv,
+  hitThreshold, hitMargin, judge, todayRef, nogoGateOk, outcomeCounts, onset, anyOver, crossings, peakIn, pickZone, zoneMean, scoreGo, summarize, toCsv, cueDeck,
 } from './core.js';
 
 const $ = id => document.getElementById(id);
@@ -8,7 +8,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- storage ----------
 const LS = 'gng.v1';
-const APP_VERSION = 'v12';
+const APP_VERSION = 'v13';
 let micNode = null;
 const setHitBand = () => { if (micNode) micNode.port.postMessage({ f0: CFG.hitHz }); };
 let db;
@@ -260,6 +260,7 @@ function speak(text) {
 
 // ---------- run control ----------
 const ABORT = new Error('abort'), SKIP = new Error('skip');
+let deck = null;   // this block's cue deck (cueDeck in core.js)
 let run = { abort: false, paused: false, active: false };
 
 async function tick(ms = 20) {
@@ -512,7 +513,7 @@ async function doRep(ph) {
 
 async function repInner({ phase, block, deadline }) {
   const T = TESTS[S.test];
-  const cue = phase === 'baseline' || phase === 'ext' || Math.random() < CFG.goRatio ? 'go' : 'nogo';
+  const cue = phase === 'block' && deck ? deck.next() : 'go';
   const rec = {
     ts: new Date().toISOString(), pos: S.pos, test: S.test, prepAction: T.prep ? S.prepAction : '',
     phase, block, cue, result: null, why: '', rt: null, armMs: null, footMs: null, deadline,
@@ -526,6 +527,7 @@ async function repInner({ phase, block, deadline }) {
     const h = crossings(A.t, A.hp, CAL.thr, m0, micNow());
     if (h.length) {
       if (await tripleHit(h[0])) { pause(); await tick(); }
+      if (phase === 'block' && deck) deck.putBack(cue);
       return finishRep(rec, 'early', 'hit before cue');
     }
   }
@@ -560,7 +562,7 @@ async function repInner({ phase, block, deadline }) {
 
   if (T.prep) {
     const pre = crossings(A.t, A.hp, CAL.thr, prepT + CAL.L, cueT + CAL.L, 0.12, ignore);
-    if (pre.length) return finishRep(rec, 'early', 'hit during prep');
+    if (pre.length) { if (phase === 'block' && deck) deck.putBack(cue); return finishRep(rec, 'early', 'hit during prep'); }
     if (zoneOnset(ALL(), CAL.allThr, prepT, prepT + CFG.prepSeenSec) == null) return finishRep(rec, 'void', 'no prep seen');
   }
   const hits = crossings(A.t, A.hp, CAL.thr, cueT + CAL.L, winEnd + CAL.L, 0.12, ignore);
@@ -718,6 +720,7 @@ async function session() {
 
     for (let b = 1; b <= CFG.blocks; b++) {
       head(`Block ${b} of ${CFG.blocks}`);
+      deck = cueDeck(CFG.goRatio);
       await speak(`Block ${b}`);
       const t0 = performance.now();
       while (performance.now() - t0 < CFG.blockSec * 1000) {
